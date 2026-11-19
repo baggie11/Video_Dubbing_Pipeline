@@ -176,10 +176,59 @@ unless noted. "Status" is `active` unless superseded.
 - **Result:** max onset offset 90 ms (hi), 70 ms (ta), 90 ms (bn); 26 segments measured; audio/video start delta 0 ms; duration delta 0.7 ms; all three MP4s 329.267 s. Skipped-window original speech remains ~32 dB down.
 - **Why:** Demonstrates the ±300 ms sync target is measured and met, not assumed.
 
+## D30 — Tamil refresh run (active)
+
+- **Decision:** After API limits were refreshed, re-ran Tamil only into `out_ta_refresh/` with `--max-workers 2`; existing `out/` was left untouched.
+- **Result:** 13/13 dubbed, 0 skipped, 683.97 s, ₹5.0802, mean CER 0.0916, max onset offset 90 ms, stream start delta 0 ms, duration delta 0.7 ms.
+- **Caveat:** LLM calls returned 404 `model_not_found` for `llama-3.1-8b-instant`; deterministic fallbacks handled segmentation, glossary, condensation, voice style and QA.
+
+## D31 — Speaker-voice consistency guard (active)
+
+- **Decision:** `cluster_speakers()` now accepts a 2-way split only when the gap between cluster centres is at least `max(0.35, 1.5 × max(within-cluster spread))`; otherwise it returns one label and therefore one voice.
+- **Why:** The sample is a single presenter. Forced 2-means split natural pitch variation (scores 7.69–8.41, centre gap ≈0.33, within-spread ≈0.39) into male Arun / female Anitha chunks, which sounded like two speakers. The assignment asks for consistency “if you can”, not forced switching.
+- **Consequence:** `voices.single_ta.yaml` maps both labels to Anitha; regenerated `out_ta_single_voice/` uses one voice for all 13 segments. Unit tests cover clear-two-speaker and single-speaker-continuum cases.
+
+## D32 — CLI path coercion fix (active)
+
+- **Decision:** `Settings.__post_init__` converts `glossary` and `voices` CLI strings to `Path`, matching `input`/`out`/`cache_dir`/`work_dir`.
+- **Why:** The first single-voice rerun crashed with `AttributeError: 'str' object has no attribute 'exists'` in `load_voice_overrides()`. A regression test now covers string paths.
+
+## D33 — Voice metadata follows the chosen voice (active)
+
+- **Decision:** `VoicePlan.gender` is derived from the selected voice name after overrides, rather than from the cluster label alone.
+- **Why:** `voices.single_ta.yaml` maps speaker label `0` to Anitha; reporting `gender: male` in `segments.ta.json` was misleading even though the audio was correct.
+- **Consequence:** `out_ta_single_voice/ta/segments.ta.json` now records `gender: female`; no audio or cache change.
+
+## D34 — LLM-enabled rerun and budget cap
+
+- **Decision:** After `LLM_MODEL` was corrected to `qwen/qwen3.8-27b`, re-ran Tamil with LLM assistance enabled into `out_ta_llm/`, reusing the single-voice cache.
+- **Observation:** LLM calls succeeded (0 `LLM call failed` warnings). LLM segmentation produced 49 segments instead of 13, which greatly increased Bodhan translate/speak attempts.
+- **Result:** Budget hit `₹10.001955 / ₹10.0`; 8 segments dubbed, 41 skipped with reasons, 0 LLM failures. Run status remains `ok` because every skipped segment is explicitly recorded.
+- **Caveat:** This output is not full coverage; `out_ta_single_voice/` remains the complete Tamil deliverable.
+
+## D35 — Deterministic punctuation split restored (active)
+
+- **Decision:** For the final Tamil rerun, `--no-llm` disables LLM planning so the 13-segment punctuation split and deterministic fallbacks are used.
+- **Bug found:** `texts.values()` joined ASR results in concurrent completion order, so glossary hint order changed between runs and broke content-addressed translation cache keys.
+- **Fix:** Join transcripts in chunk order via `ordered_transcript_text()`, and sort glossary hints case-insensitively in `english_side()`. Existing cache entries were aliased to the new stable keys without new API calls.
+- **Result:** `out_ta_deterministic_final/` completed 13/13 with 0 skipped, 0 live API calls, 0 new spend, max sync offset 70 ms, and Anitha as the only voice. `pytest -q` → 30 passed, 1 skipped.
+
+## D36 — ASR and segmentation are separate stages
+
+- **Decision:** Indic-Transcribe remains the only ASR engine. Audio is first chunked into ≤30 s API windows, transcribed, and only then split into dubbing units.
+- **Why:** Indic-Transcribe returns English text but does not provide dependable sentence-level dubbing boundaries. VAD provides acoustic speech/silence boundaries, not semantic sentence ends. Per-segment translation, TTS, timing fit, QA and retries require smaller units.
+- **Consequence:** Deterministic punctuation splitting produces 13 dubbing units for the sample. The optional LLM splitter is English-side planning only and never performs ASR, MT or TTS.
+
+## D37 — LLM split is validated English-only planning
+
+- **Decision:** `llm_split()` accepts LLM proposals only when the rejoined normalized English words exactly match the ASR transcript; otherwise it falls back to `split_sentences()`.
+- **Why:** Prevent omission, addition or paraphrasing in the planning stage while still allowing the LLM to propose better phrase boundaries.
+- **Consequence:** With the working model, the LLM produced 49 clause-level units and exhausted the budget through extra translation/speech calls. The final output uses `--no-llm` and the deterministic 13-unit split.
+
 ---
 
 ## Open items
 
-- Full coverage rerun needs additional Bodhan credit; lower `--max-workers` to 2–3 to avoid Groq 429s.
+- Full coverage rerun for hi/bn still needs additional Bodhan credit; lower `--max-workers` to 2–3 to avoid Groq 429s.
 - Native-speaker review of back-transcription CER still valuable (Indic-Transcribe's own CER is ~18%).
 - Optional stretch goals not implemented: Indic-OCR on-screen text, demucs-style vocal separation.

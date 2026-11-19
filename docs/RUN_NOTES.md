@@ -101,8 +101,153 @@ After the final offline remix:
 All are within the ±300 ms / ±100 ms targets. `report.json` records per-segment offsets
 under `languages.<lang>.sync_per_segment`.
 
-## Not done (per user decision)
+## Tamil-only refresh after API top-up
 
-- No credit top-up; skipped segments remain silent in the dub-only speech windows and
-  are listed with reasons in `report.json` / `segments.<lang>.json`.
+Command (output kept separate from the first run):
+
+```bash
+python -m bodhan_dub \
+  --input sample_data/English.mp4 \
+  --langs ta \
+  --out out_ta_refresh \
+  --max-workers 2
+```
+
+| Metric | Value |
+| --- | --- |
+| Status | `ok` |
+| Elapsed | 683.97 s (~11.4 min) |
+| Dubbed / skipped | 13 / 0 |
+| Cost | ₹5.0802 (transcribe ₹0.79, translate ₹0.04, speak ₹4.25) |
+| QA passed / flagged | 10 / 3 (repetition, accepted) |
+| Mean CER | 0.0916 |
+| Retries | 14 |
+| Max onset offset | 90 ms |
+| Stream start / duration delta | 0 ms / 0.7 ms |
+
+`out_ta_refresh/` contains `report.json`, `transcript.en.json`, and
+`ta/{video.ta.mp4, subtitles.ta.srt, segments.ta.json}`.
+
+### Single-voice correction
+
+The first refresh alternated Arun (male) and Anitha (female) because the pitch-based
+2-way speaker split treated one presenter's natural pitch variation as two speakers.
+Evidence: proxy scores 7.69–8.41, centre gap ≈0.33, within-cluster spread ≈0.39;
+true F0 estimates 172–232 Hz with heavy overlap. D31 adds a separation guard, and the
+output was regenerated with one consistent voice:
+
+```bash
+python -m bodhan_dub \
+  --input sample_data/English.mp4 \
+  --langs ta \
+  --out out_ta_single_voice \
+  --cache-dir out_ta_refresh/.cache \
+  --voices voices.single_ta.yaml \
+  --max-workers 2
+```
+
+| Metric | Value |
+| --- | --- |
+| Status | `ok` |
+| Voices used | `Anitha` only (all 13 segments) |
+| Dubbed / skipped | 13 / 0 |
+| Elapsed / cost | 515.83 s / ₹3.2551 (cache reused) |
+| QA passed / flagged | 10 / 3 |
+| Mean CER | 0.0711 |
+| Max onset offset | 90 ms |
+| Stream start / duration delta | 0 ms / 0.7 ms |
+
+A `str`-vs-`Path` bug in `--voices` handling was found and fixed during this rerun (D32).
+Voice metadata now reports the gender of the chosen voice, not the cluster label (D33).
+`pytest -q`: 28 passed, 1 skipped.
+
+## LLM-enabled rerun (budget capped)
+
+With `LLM_MODEL=qwen/qwen3.8-27b`, the LLM worked with no `model_not_found` or other
+`LLM call failed` warnings. LLM segmentation split the transcript into 49 segments
+instead of 13, so many more translation and speech calls were attempted.
+
+```bash
+python -m bodhan_dub \
+  --input sample_data/English.mp4 \
+  --langs ta \
+  --out out_ta_llm \
+  --cache-dir out_ta_single_voice/.cache \
+  --voices voices.single_ta.yaml \
+  --max-workers 2
+```
+
+| Metric | Value |
+| --- | --- |
+| Status | `ok` (with skips) |
+| Dubbed / skipped | 8 / 41 |
+| LLM failures | 0 |
+| Budget errors | Account spend reached ₹10.001955 against ₹10.0 |
+| Retries | 134 segment retries, 367 translate retries |
+| Cost recorded for this run | ₹1.6667 |
+| Maximum onset offset | 80 ms over 8 measured segments |
+
+Skipped segments are listed with reasons in `out_ta_llm/report.json` and
+`out_ta_llm/ta/segments.ta.json`. This run is not a replacement for the complete
+13/13 `out_ta_single_voice/` output.
+
+## Why splitting still happens after ASR
+
+Bodhan Indic-Transcribe is the only ASR. It converts each ≤30 s audio chunk into English
+text. It does not provide reliable sentence-level dubbing boundaries, so the pipeline
+splits the English transcript into dubbing units after transcription.
+
+| Stage | Engine | Purpose |
+| --- | --- | --- |
+| VAD | local | Find speech vs non-speech regions |
+| Chunking | local | Split long speech runs into ≤30 s ASR API windows |
+| ASR | Indic-Transcribe | Convert audio chunks to English text |
+| Segmentation | local punctuation splitter or optional LLM | Convert flat English text into dubbing units |
+| Timing | local | Allocate each unit to a speech-aligned sub-window |
+| MT | Indic-Translate | Translate each English unit into the target language |
+| TTS | Indic-Speak | Synthesize each translated unit |
+| Mix | local | Duck/gate original speech, place dubbed clips, mux MP4 |
+
+The LLM splitter only re-segmented English text that ASR had already produced. It did
+not transcribe, translate or synthesize anything. It accepted a split only if the
+normalized words were unchanged. In the LLM-enabled run it produced 49 units instead
+of the deterministic 13, which caused the Bodhan budget cap. The final run used
+`--no-llm` and therefore used the deterministic punctuation split.
+
+## Final deterministic rerun
+
+The working LLM model (`qwen/qwen3.8-27b`) over-segmented the transcript, so the final
+run disables LLM planning and uses the deterministic 13-segment punctuation split:
+
+```bash
+python -m bodhan_dub \
+  --input sample_data/English.mp4 \
+  --langs ta \
+  --out out_ta_deterministic_final \
+  --cache-dir out_ta_refresh/.cache \
+  --voices voices.single_ta.yaml \
+  --no-llm \
+  --max-workers 2
+```
+
+| Metric | Value |
+| --- | --- |
+| Status | `ok` |
+| Dubbed / skipped | 13 / 0 |
+| Voices used | `Anitha` only |
+| Live API calls / new spend | 0 / ₹0.00 |
+| QA passed / flagged | 10 / 3 (repetition, accepted) |
+| Mean CER | 0.0891 |
+| Max onset offset | 70 ms over 13 measured segments |
+| Stream alignment | `true` |
+
+A cache-key instability caused by ASR completion order was fixed (D35), and existing
+cache entries were aliased to the stable keys, so no further API spend was needed.
+`pytest -q`: 30 passed, 1 skipped. `out_ta_deterministic_final/` is the current
+Tamil deliverable; `out_ta_single_voice/` remains the equivalent earlier deliverable.
+
+## Not done
+
+- hi/bn remain partially dubbed from the original run; a full-coverage rerun still needs additional credit.
 - No demo recording or Cookbook PR yet.
+- LLM planning is available via `LLM_MODEL=qwen/qwen3.8-27b` but is not used in the final output.
