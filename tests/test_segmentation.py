@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+
+from bodhan_dub.pipeline import ordered_transcript_text
 from bodhan_dub.segmentation import allocate_timings, build_chunks, llm_split, split_sentences
 from bodhan_dub.vad import SpeechInterval
 
@@ -38,6 +41,12 @@ def test_llm_split_rejects_content_changes():
 
     output = llm_split("A completely different set of words that should not be accepted at all.", FakeLLM(), Logger())
     assert output == split_sentences("A completely different set of words that should not be accepted at all.")
+
+
+def test_transcript_text_is_independent_of_asr_completion_order():
+    chunks = [SimpleNamespace(id="a"), SimpleNamespace(id="b")]
+    assert ordered_transcript_text(chunks, {"b": "B", "a": "A"}) == "A B"
+    assert ordered_transcript_text(chunks, {"a": "A", "b": "B"}) == "A B"
 
 
 def test_timing_allocation_is_monotonic_and_complete():

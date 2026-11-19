@@ -30,7 +30,7 @@ class Glossary:
         terms = self.relevant_terms(text)
         if not terms:
             return text
-        preserved = ", ".join(terms[:12])
+        preserved = ", ".join(sorted((term for term in terms[:12]), key=str.lower))
         return f"{text}\n[Keep these English terms and numbers unchanged: {preserved}.]"
 
 

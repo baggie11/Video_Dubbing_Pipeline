@@ -62,6 +62,11 @@ def srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{milliseconds:03d}"
 
 
+def ordered_transcript_text(chunks: list[Chunk], texts: dict[str, str]) -> str:
+    """Join ASR results in chunk order, not concurrent completion order."""
+    return " ".join(texts.get(chunk.id, "") for chunk in chunks)
+
+
 def write_srt(records: list[dict[str, Any]], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     blocks: list[str] = []
@@ -144,7 +149,7 @@ def build_context(settings: Settings, logger: logging.Logger, clients: Clients, 
     report.set_transcript(transcript.to_dict())
     logger.info("transcript written", extra={"stage": "segment", "segments": len(transcript.segments), "path": str(transcript_path)})
 
-    glossary = build_glossary(" ".join(texts.values()), settings.glossary, clients.llm, logger)
+    glossary = build_glossary(ordered_transcript_text(chunks, texts), settings.glossary, clients.llm, logger)
     original_audio = extract_audio_48k(settings.input, settings.work_dir / f"{work_key}_original48k.wav")
     return Context(
         settings=settings, logger=logger, clients=clients, report=report, meta=meta,
