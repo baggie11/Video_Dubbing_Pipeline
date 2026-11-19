@@ -52,6 +52,7 @@ class Context:
     voice_overrides: dict[str, Any]
     original_audio: Path | None
     intervals: list[SpeechInterval]
+    speaker_count: int
 
 
 def srt_timestamp(seconds: float) -> str:
@@ -137,6 +138,8 @@ def build_context(settings: Settings, logger: logging.Logger, clients: Clients, 
 
     scores = {chunk.id: pitch_score(audio[int(chunk.start * sr) : int(chunk.end * sr)], sr) for chunk in chunks}
     labels_list = cluster_speakers(list(scores.values()))
+    speaker_count = len(set(labels_list)) or 1
+    logger.info("speaker count resolved", extra={"stage": "speaker", "count": speaker_count})
     speaker_labels = {chunk.id: label for chunk, label in zip(chunks, labels_list)}
     transcript = build_segments(chunks, texts, speaker_labels, clients.llm, logger)
     retimed = retime_segments_to_onsets(transcript.segments, audio, sr)
@@ -155,7 +158,7 @@ def build_context(settings: Settings, logger: logging.Logger, clients: Clients, 
         settings=settings, logger=logger, clients=clients, report=report, meta=meta,
         wav16=wav16, audio=audio, sr=sr, transcript=transcript, glossary=glossary,
         voice_overrides=load_voice_overrides(settings.voices), original_audio=original_audio,
-        intervals=intervals,
+        intervals=intervals, speaker_count=speaker_count,
     )
 
 
@@ -173,9 +176,19 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
 
     speakers = sorted({segment.speaker for segment in ctx.transcript.segments})
     voice_plans = {
-        speaker: choose_voice(lang, speaker, settings.style or "", ctx.voice_overrides, clients.llm, logger)
+        speaker: choose_voice(
+            lang, speaker, settings.style or "", ctx.voice_overrides, clients.llm, logger,
+            speaker_count=ctx.speaker_count,
+            single_voice_gender=settings.voice_gender,
+            segment_id=f"speaker_{speaker}",
+        )
         for speaker in speakers
     }
+    logger.info("voice plans selected", extra={
+        "stage": "voice", "lang": lang, "speaker_count": ctx.speaker_count,
+        "voice_gender_choice": settings.voice_gender if ctx.speaker_count == 1 else None,
+        "voices": sorted({plan.voice for plan in voice_plans.values()}),
+    })
 
     for segment in ctx.transcript.segments:
         target_s = max(0.2, segment.end - segment.start)
@@ -294,6 +307,10 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
     return {
         "status": "ok",
         "output_duration_s": ctx.meta["duration"],
+        "speaker_count": ctx.speaker_count,
+        "voice_policy": "single" if ctx.speaker_count == 1 else "two_speaker_auto",
+        "voice_gender_choice": settings.voice_gender if ctx.speaker_count == 1 else None,
+        "voices_used": sorted({plan.voice for plan in voice_plans.values()}),
         "video": str(video_out.relative_to(settings.out)),
         "subtitles": str((lang_dir / f"subtitles.{lang}.srt").relative_to(settings.out)),
         "segments_file": str(segments_path.relative_to(settings.out)),

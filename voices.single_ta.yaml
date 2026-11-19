@@ -1,0 +1,6 @@
+# Explicit opt-in: force one consistent Tamil voice regardless of detected speakers.
+# Default runs do not need this file: one presenter uses Anitha (configurable with
+# --voice-gender), while two detected presenters switch between Arun and Anitha.
+ta:
+  male: Anitha
+  female: Anitha

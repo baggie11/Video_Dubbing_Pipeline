@@ -1,4 +1,6 @@
-# Speaker 0 = lower-pitch cluster, speaker 1 = higher-pitch cluster.
+# Optional overrides. Without this file, one detected presenter uses the preferred
+# single voice (Anitha for Tamil by default), while two detected presenters switch
+# automatically: speaker 0 = lower-pitch/male, speaker 1 = higher-pitch/female.
 hi:
   male: Amit
   female: Kavya

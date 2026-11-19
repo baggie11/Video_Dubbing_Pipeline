@@ -24,6 +24,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--voices", help="YAML voice overrides")
     parser.add_argument("--code-mixed", action="store_true", help="Use Indic-Translate's codemix script")
     parser.add_argument("--style", help="Indic-Speak delivery style (default: educational lecture)")
+    parser.add_argument(
+        "--voice-gender", choices=("female", "male"), default="female",
+        help="Voice to use when only one presenter is detected (default: female/Anitha for Tamil)",
+    )
     parser.add_argument("--max-workers", type=int, default=4, help="Concurrent API calls / languages")
     parser.add_argument("--no-llm", action="store_true", help="Use deterministic fallbacks only")
     parser.add_argument("--cache-dir", help="Directory for cached paid API responses")
@@ -53,6 +57,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         voices=args.voices,
         code_mixed=args.code_mixed,
         style=args.style,
+        voice_gender=args.voice_gender,
         max_workers=args.max_workers,
         cache_dir=args.cache_dir,
         work_dir=args.work_dir,

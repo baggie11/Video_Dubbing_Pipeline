@@ -37,10 +37,21 @@ def choose_voice(
     overrides: dict[str, Any],
     llm: LLMClient,
     logger: logging.Logger,
+    *,
+    speaker_count: int = 2,
+    single_voice_gender: str = "female",
     segment_id: str = "",
 ) -> VoicePlan:
-    """Cluster label 1 is the higher-pitch (conventionally female) voice."""
-    gender = "female" if speaker == 1 else "male"
+    """Choose a voice from the detected speaker count and user preference.
+
+    Two detected speakers switch automatically: lower-pitch label 0 uses the male
+    voice, higher-pitch label 1 the female voice. A single detected presenter uses
+    the preferred gender voice instead of the pitch-derived label.
+    """
+    if speaker_count == 1:
+        gender = "female" if single_voice_gender == "female" else "male"
+    else:
+        gender = "female" if speaker == 1 else "male"
     candidates = VOICE_LIBRARY.get(lang, {}).get(gender, [])
     if not candidates:
         candidates = VOICE_LIBRARY[lang]["male"] + VOICE_LIBRARY[lang]["female"]

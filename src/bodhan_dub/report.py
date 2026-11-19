@@ -41,6 +41,7 @@ class Report:
                     "code_mixed": settings.code_mixed,
                     "script": settings.script,
                     "style": settings.style,
+                    "voice_gender": settings.voice_gender,
                     "max_workers": settings.max_workers,
                     "use_llm": settings.use_llm,
                 },

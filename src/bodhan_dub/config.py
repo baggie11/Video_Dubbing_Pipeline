@@ -126,6 +126,7 @@ class Settings:
     voices: Path | None = None
     code_mixed: bool = False
     style: str | None = None
+    voice_gender: str = "female"
     max_workers: int = 4
     max_translate_retries: int = 4
     max_synth_retries: int = 3
@@ -158,6 +159,8 @@ class Settings:
             self.style = DEFAULT_STYLE
         if self.style not in STYLES:
             raise ValueError(f"Unsupported style {self.style!r}. Choose from: {', '.join(sorted(STYLES))}")
+        if self.voice_gender not in {"female", "male"}:
+            raise ValueError(f"Unsupported voice gender {self.voice_gender!r}. Choose from: female, male")
         self.max_workers = max(1, int(self.max_workers))
         self.out.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)

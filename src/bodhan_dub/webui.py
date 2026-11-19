@@ -43,6 +43,7 @@ a{color:#0a58ca}
 <label>Target languages (comma-separated, e.g. hi,ta,bn)</label><input name="langs" value="hi,ta,bn" required>
 <label>Glossary YAML (optional)</label><input type="file" name="glossary" accept=".yaml,.yml">
 <label>Voice overrides YAML (optional)</label><input type="file" name="voices" accept=".yaml,.yml">
+<label>Single-presenter voice</label><select name="voice_gender"><option value="female">Female (Anitha for Tamil)</option><option value="male">Male (Arun for Tamil)</option></select>
 <label><input type="checkbox" name="code_mixed" style="width:auto"> Code-mixed output</label>
 <label><input type="checkbox" name="no_llm" style="width:auto"> Deterministic mode (no LLM)</label>
 <button type="submit">Start dubbing</button>
@@ -97,6 +98,7 @@ async def create_job(
     voices: UploadFile | None = File(None),
     code_mixed: bool = Form(False),
     no_llm: bool = Form(False),
+    voice_gender: str = Form("female"),
 ) -> JSONResponse:
     job_id = uuid.uuid4().hex[:12]
     job_dir = WEB_ROOT / job_id
@@ -117,6 +119,7 @@ async def create_job(
         glossary=glossary_path if glossary else None,
         voices=voices_path if voices else None,
         code_mixed=code_mixed,
+        voice_gender=voice_gender,
         use_llm=not no_llm,
     )
     logger = logging.getLogger(f"bodhan_dub.job.{job_id}")

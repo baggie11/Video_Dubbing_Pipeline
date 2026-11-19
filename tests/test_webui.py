@@ -25,10 +25,12 @@ def test_web_job_flow(tmp_path, monkeypatch):
 
     monkeypatch.setattr(webui, "run_pipeline", fake_run)
     client = TestClient(webui.app)
-    assert client.get("/").status_code == 200
+    page = client.get("/")
+    assert page.status_code == 200
+    assert 'name="voice_gender"' in page.text
     response = client.post(
         "/api/jobs",
-        data={"langs": "hi", "code_mixed": "false", "no_llm": "true"},
+        data={"langs": "hi", "code_mixed": "false", "no_llm": "true", "voice_gender": "male"},
         files={"video": ("clip.mp4", b"fake-video-bytes", "video/mp4")},
     )
     assert response.status_code == 200, response.text
