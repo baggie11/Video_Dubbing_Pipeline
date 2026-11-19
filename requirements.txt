@@ -1,0 +1,11 @@
+# Runtime dependencies (pinned; the Cookbook validator requires == versions)
+numpy==2.2.6
+soundfile==0.13.1
+librosa==0.11.0
+requests==2.32.5
+openai==2.9.0
+PyYAML==6.0.3
+python-dotenv==1.0.0
+fastapi==0.115.0
+uvicorn==0.30.0
+python-multipart==0.0.20

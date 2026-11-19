@@ -1,0 +1,13 @@
+# Speaker 0 = lower-pitch cluster, speaker 1 = higher-pitch cluster.
+hi:
+  male: Amit
+  female: Kavya
+ta:
+  male: Arun
+  female: Anitha
+bn:
+  male: Sourav
+  female: Ishita
+speaker_1:
+  hi:
+    female: Suhani

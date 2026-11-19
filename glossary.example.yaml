@@ -1,0 +1,10 @@
+# Terms that must stay consistent across every language.
+terms:
+  - Pythagoras
+  - theorem
+  - 3.14
+  - GPS
+
+# Optional language-specific hints; values are metadata for translators, not generated target text.
+preserve:
+  GPS: Global Positioning System

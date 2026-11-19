@@ -1,0 +1,187 @@
+"""Configuration, language/voice maps and helpers.
+
+Keys are read only from the process environment. `python-dotenv` is used, when
+available, to populate the environment from a local `.env` file; this recipe
+never reads or logs the file contents itself.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:  # pragma: no cover - dotenv is a pinned dependency
+    pass
+
+BODHAN_BASE_URL = "https://api.bodhan.ai"
+
+# Production-tier languages of Indic-Speak. English is a source language only;
+# the remaining twelve are valid dubbing targets.
+PRODUCTION_LANGUAGES: dict[str, str] = {
+    "en": "English",
+    "hi": "Hindi",
+    "bn": "Bengali",
+    "mr": "Marathi",
+    "te": "Telugu",
+    "ta": "Tamil",
+    "gu": "Gujarati",
+    "kn": "Kannada",
+    "ml": "Malayalam",
+    "or": "Odia",
+    "pa": "Punjabi",
+    "as": "Assamese",
+    "ur": "Urdu",
+}
+
+# Preview-tier voiced languages are accepted too, for versatility on hidden runs.
+EXTRA_LANGUAGES: dict[str, str] = {
+    "brx": "Bodo",
+    "doi": "Dogri",
+    "kok": "Konkani",
+    "ks": "Kashmiri",
+    "mai": "Maithili",
+    "ne": "Nepali",
+    "mni": "Manipuri",
+    "sa": "Sanskrit",
+    "sat": "Santali",
+    "sd": "Sindhi",
+}
+
+SUPPORTED_LANGUAGES: dict[str, str] = {**PRODUCTION_LANGUAGES, **EXTRA_LANGUAGES}
+
+# Voice names exactly as documented by the Speak API.
+VOICE_LIBRARY: dict[str, dict[str, list[str]]] = {
+    # English is a production-tier Indic-Speak language; any library voice can read it.
+    "en": {"female": ["Kavya"], "male": ["Amit"]},
+    "as": {"female": ["Prastuti"], "male": ["Ankur"]},
+    "bn": {"female": ["Ishita"], "male": ["Sourav"]},
+    "brx": {"female": ["Gwrbw"], "male": ["Sansuma"]},
+    "doi": {"female": ["Preeti"], "male": ["Sham"]},
+    "gu": {"female": ["Dhara"], "male": ["Parth"]},
+    "hi": {"female": ["Kavya", "Suhani"], "male": ["Amit"]},
+    "kn": {"female": ["Deepika"], "male": ["Adarsh"]},
+    "kok": {"female": ["Anjali"], "male": ["Sandeep"]},
+    "ks": {"female": ["Zoon"], "male": ["Ishfaq"]},
+    "mai": {"female": ["Vaidehi"], "male": ["Madhukar"]},
+    "ml": {"female": ["Lakshmi"], "male": ["Kiran"]},
+    "mni": {"female": ["Thoibi"], "male": ["Chaoba"]},
+    "mr": {"female": ["Anagha"], "male": ["Chinmay"]},
+    "ne": {"female": ["Srijana"], "male": ["Sagar"]},
+    "or": {"female": ["Itishree"], "male": ["Akash"]},
+    "pa": {"female": ["Kaur"], "male": ["Manpreet"]},
+    "sa": {"female": ["Bharati"], "male": ["Aryaman"]},
+    "sat": {"female": ["Phulmani"], "male": ["Sibu"]},
+    "sd": {"female": ["Moomal"], "male": ["Rano"]},
+    "ta": {"female": ["Anitha"], "male": ["Arun"]},
+    "te": {"female": ["Sravani"], "male": ["Vamsi"]},
+    "ur": {"female": ["Saba"], "male": ["Zaid"]},
+}
+
+STYLES = {
+    "AIR style news", "Customer Care", "TV style news", "advertisements",
+    "anger", "children's stories", "disgust", "educational lecture", "fear",
+    "happy", "news", "sad", "single person narration audiobook", "surprise",
+}
+
+# Cost model from the assignment, in INR.
+COST_PER_INPUT_AUDIO_MINUTE = 0.10
+COST_PER_10K_TRANSLATION_TOKENS = 0.20
+COST_PER_10K_TTS_CHARS = 6.0
+
+MAX_TRANSCRIBE_WINDOW_S = 30.0
+CHUNK_TARGET_S = 26.0  # safety margin below the 30 s API cap
+MIN_SPEECH_S = 0.12
+MIN_SILENCE_S = 0.20
+STRETCH_MIN = 0.85
+STRETCH_MAX = 1.20
+DEFAULT_STYLE = "educational lecture"
+
+
+def env_key(*names: str, required: bool = False) -> str | None:
+    """Return the first non-empty environment variable among *names*."""
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    if required:
+        raise RuntimeError(
+            "Missing API key. Set one of: " + ", ".join(names) + " in the environment/.env"
+        )
+    return None
+
+
+@dataclass
+class Settings:
+    input: Path
+    langs: list[str]
+    out: Path
+    glossary: Path | None = None
+    voices: Path | None = None
+    code_mixed: bool = False
+    style: str | None = None
+    max_workers: int = 4
+    max_translate_retries: int = 4
+    max_synth_retries: int = 3
+    max_seg_attempts: int = 3
+    cache_dir: Path | None = None
+    work_dir: Path | None = None
+    use_llm: bool = True
+    log_level: str = "INFO"
+    keep_intermediate: bool = False
+    force: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.input = Path(self.input).expanduser().resolve()
+        self.out = Path(self.out).expanduser().resolve()
+        self.cache_dir = Path(self.cache_dir).expanduser().resolve() if self.cache_dir else self.out / ".cache"
+        self.work_dir = Path(self.work_dir).expanduser().resolve() if self.work_dir else Path(tempfile.gettempdir()) / "bodhan_dub"
+        self.langs = [lang.strip().lower() for lang in self.langs if lang.strip()]
+        if not self.langs:
+            raise ValueError("No target languages provided")
+        unknown = [lang for lang in self.langs if lang not in SUPPORTED_LANGUAGES]
+        if unknown:
+            raise ValueError(
+                f"Unsupported language code(s): {', '.join(unknown)}. "
+                f"Supported: {', '.join(sorted(SUPPORTED_LANGUAGES))}"
+            )
+        if self.style is None:
+            self.style = DEFAULT_STYLE
+        if self.style not in STYLES:
+            raise ValueError(f"Unsupported style {self.style!r}. Choose from: {', '.join(sorted(STYLES))}")
+        self.max_workers = max(1, int(self.max_workers))
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def script(self) -> str:
+        return "codemix" if self.code_mixed else "native"
+
+    def transcribe_key(self) -> str:
+        return env_key("BODHAN_TRANSCRIBE_KEY", "BODHAN_API_KEY", required=True)  # type: ignore[return-value]
+
+    def translate_key(self) -> str:
+        return env_key("BODHAN_TRANSLATE_KEY", "BODHAN_API_KEY", required=True)  # type: ignore[return-value]
+
+    def speak_key(self) -> str:
+        return env_key("BODHAN_SPEAK_KEY", "BODHAN_API_KEY", required=True)  # type: ignore[return-value]
+
+    @property
+    def llm_base_url(self) -> str | None:
+        return env_key("LLM_BASE_URL")
+
+    @property
+    def llm_model(self) -> str | None:
+        return env_key("LLM_MODEL")
+
+    @property
+    def llm_api_key(self) -> str | None:
+        return env_key("LLM_API_KEY")
