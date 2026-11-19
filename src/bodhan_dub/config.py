@@ -141,6 +141,8 @@ class Settings:
     def __post_init__(self) -> None:
         self.input = Path(self.input).expanduser().resolve()
         self.out = Path(self.out).expanduser().resolve()
+        self.glossary = Path(self.glossary).expanduser().resolve() if self.glossary else None
+        self.voices = Path(self.voices).expanduser().resolve() if self.voices else None
         self.cache_dir = Path(self.cache_dir).expanduser().resolve() if self.cache_dir else self.out / ".cache"
         self.work_dir = Path(self.work_dir).expanduser().resolve() if self.work_dir else Path(tempfile.gettempdir()) / "bodhan_dub"
         self.langs = [lang.strip().lower() for lang in self.langs if lang.strip()]

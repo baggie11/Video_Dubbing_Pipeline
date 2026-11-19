@@ -125,5 +125,15 @@ def cluster_speakers(scores: list[float]) -> list[int]:
                 centers[k] = float(points.mean())
     if min(int(np.sum(labels == 0)), int(np.sum(labels == 1))) < max(1, len(values) // 10):
         return [0] * len(scores)
+    # A 2-way k-means always produces two clusters, even for a single speaker
+    # with natural pitch variation. Only accept the split when the gap between
+    # cluster centres is clearly larger than the spread inside each cluster.
+    separation = abs(float(centers[1] - centers[0]))
+    spreads = []
+    for cluster in (0, 1):
+        points = values[labels == cluster]
+        spreads.append(float(points.max() - points.min()) if len(points) > 1 else 0.0)
+    if separation < max(0.35, 1.5 * max(spreads)):
+        return [0] * len(scores)
     # Label 1 = higher pitch = conventionally female voice.
     return [int(label) for label in labels]

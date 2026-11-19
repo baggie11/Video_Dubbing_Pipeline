@@ -74,4 +74,15 @@ def choose_voice(
         proposed = str(result.get("style", "")) if isinstance(result, dict) else ""
         if proposed in allowed:
             chosen_style = proposed
-    return VoicePlan(voice=voice, style=chosen_style, gender=gender)
+    # Report the gender of the voice actually chosen, not of the cluster label:
+    # an override may deliberately map a male-labelled cluster to a female voice.
+    actual_gender = next(
+        (
+            candidate_gender
+            for group in VOICE_LIBRARY.values()
+            for candidate_gender, names in group.items()
+            if voice in names
+        ),
+        gender,
+    )
+    return VoicePlan(voice=voice, style=chosen_style, gender=actual_gender)
