@@ -202,7 +202,7 @@ If translated speech is more than 1.20× its slot, the LLM shortens the English 
 
 | Check | How it is measured |
 | --- | --- |
-| Segment start within ±300 ms | Clips are placed at source timestamps; offset is reported from the placement. |
+| Segment start within ±300 ms | Segment starts are snapped to measured speech onsets; offset is measured from waveforms on the speech-only bus (10 ms frames) and cross-checked with ffprobe stream start times. |
 | Speed change 0.85×–1.20× | Stretch is clamped; violations counted in `report.json`. |
 | Coverage | Every segment is dubbed or skipped with a logged reason. |
 | Content fidelity | Each dubbed clip is back-transcribed with Indic-Transcribe; character error rate vs the translation is stored per segment. |
@@ -218,7 +218,7 @@ Missed targets are reported with the reason rather than hidden.
 pytest -q
 ```
 
-Unit tests cover chunking, sentence splitting, timing allocation, stretch bounds, CER/repetition checks and client caching. `test_smoke.py` generates a 3-second synthetic video and runs the whole pipeline offline with fake Bodhan clients. With real keys and a 30-second clip, set `RUN_LIVE_SMOKE=1 SMOKE_VIDEO=path/to/clip.mp4` to run the hosted end-to-end smoke test.
+Unit tests cover chunking, sentence splitting, timing allocation, stretch bounds, CER/repetition checks, client caching, speech-onset sync measurement and A/V stream alignment. `test_smoke.py` generates a 3-second synthetic video and runs the whole pipeline offline with fake Bodhan clients. With real keys and a 30-second clip, set `RUN_LIVE_SMOKE=1 SMOKE_VIDEO=path/to/clip.mp4` to run the hosted end-to-end smoke test.
 
 ## Cost and runtime
 

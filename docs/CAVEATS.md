@@ -29,6 +29,8 @@
 | Overlong speech is condensed on the English side. | Technical detail can be lost when no LLM is available (70% word truncation). | With an LLM configured, condensation preserves names/numbers; all retries are logged. |
 | `run.status` can be `ok` with skipped segments. | Exit code alone does not signal partial coverage. | `report.json` → `quality_targets.coverage` and per-language `skipped_segments` / segment `error` fields carry the detail. |
 | `report.json` loudness is a target statement, not a re-measured value. | We normalize the speech bus to −16 LUFS before mixing, but do not run a post-mix `ebur128` verification. | Can be added as a QA step if required. |
+| Speech-onset sync is measured at 10 ms frame resolution from energy envelopes. | Onset values have ±10 ms quantisation and can be confused by nearby non-speech transients. | Measurement uses the speech-only bus; re-timing snaps starts to onsets; ffprobe checks stream start/duration independently. |
+| Onset-based re-timing changes segment/SRT timings. | Previously generated SRT files are refreshed on remix; downstream consumers should re-read them. | `remix` writes both `segments.<lang>.json` and `subtitles.<lang>.srt` when re-timing occurs. |
 | `remix` reconstructs clips from cached Speak WAVs. | If cache was cleared or `--force` was used, clips cannot be recovered offline. | Keep `out/.cache`; normal runs cache by default. |
 | The signed demo URL in README expires. | Link may stop working later. | Users can substitute any local video; sample run used `sample_data/English.mp4`. |
 
@@ -36,4 +38,7 @@
 
 - Full run on `sample_data/English.mp4` produced all expected artifacts but **13 of 39 target segments were skipped** due to budget/rate limits (see `docs/RUN_NOTES.md`).
 - Audio mix was corrected to suppress original speech across **all** source speech windows; the three MP4s were rebuilt offline via `python -m bodhan_dub.remix`. No further API calls were made for the remix.
+- Post-remix measurement: skipped windows are ~32 dB quieter than the source, dubbed windows are at full level; durations unchanged at 329.267 s.
+- A/V sync is now independently measured: max onset offset 90/70/90 ms (hi/ta/bn), 26 segments, stream start delta 0 ms, duration delta 0.7 ms. All within target.
+- This particular clip has silent gaps rather than background music, so the "keep non-speech audio" behaviour is exercised mainly by the unit test; it remains active for music-heavy hidden videos.
 - Full coverage requires additional Bodhan credit and a rerun with lower concurrency; user elected to ship the partial output.

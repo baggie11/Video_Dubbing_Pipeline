@@ -55,7 +55,7 @@ out/
 ## Issue found and fixed
 
 User reported hearing the original English in the dubbed videos. Diagnosis and fix are
-recorded in `DECISION_LOG.md` D23–D25:
+recorded in `DECISION_LOG.md` D23–D29:
 
 1. The ducking envelope had been built from successful placements only, so skipped
    segments left original speech at full volume. Covered windows were only −21 dB down.
@@ -64,6 +64,42 @@ recorded in `DECISION_LOG.md` D23–D25:
 3. `python -m bodhan_dub.remix --out ./out` rebuilt the three MP4s entirely from cached
    Speak WAVs and recorded fit plans — no API calls, no new spend. `report.json` records
    the remix under `run.remix`.
+
+### Verification after remix
+
+All three MP4s still probe at 329.267 s. RMS measured on a skipped speech window vs the
+same window in the source, and on a dubbed window:
+
+| Language | Skipped segment | Source RMS | Remixed RMS | Dubbed-window RMS |
+| --- | --- | --- | --- | --- |
+| hi | `c003_s01` | 0.163 | 0.004 | 0.155 |
+| ta | `c004_s01` | 0.175 | 0.004 | 0.161 |
+| bn | `c010_s01` | 0.190 | 0.005 | 0.153 |
+
+The original speech is suppressed by roughly 32 dB in skipped windows while the dubbed
+speech remains at full level. This sample clip has silent gaps rather than a music bed,
+so there is little non-speech audio to preserve here; the mix code retains it at 0.7 gain
+when present (unit-tested in `tests/test_audio_mix.py`).
+
+### A/V sync verification (D27–D29)
+
+The first measured run exposed one real problem: chunk `c002` was split at 29.2 s while
+source speech actually starts at ~29.54 s, so its dub led the source by ~340 ms. A second
+issue was a false −490 ms reading caused by detecting the ducked original bed at the
+ducking pre-roll edge. Both were fixed: sync now measures the **speech-only bus**, and
+`retime_segments_to_onsets` snaps segment starts to measured speech onsets (also applied
+on remix, which refreshes segment JSON and SRT).
+
+After the final offline remix:
+
+| Language | Measured segments | Max onset offset | Mean onset offset | Stream start delta | Duration delta |
+| --- | --- | --- | --- | --- | --- |
+| hi | 9 | 90 ms | 44.4 ms | 0 ms | −0.67 ms |
+| ta | 8 | 70 ms | 55.0 ms | 0 ms | −0.67 ms |
+| bn | 9 | 90 ms | 28.9 ms | 0 ms | −0.67 ms |
+
+All are within the ±300 ms / ±100 ms targets. `report.json` records per-segment offsets
+under `languages.<lang>.sync_per_segment`.
 
 ## Not done (per user decision)
 

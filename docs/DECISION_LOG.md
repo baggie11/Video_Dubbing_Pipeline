@@ -125,7 +125,7 @@ unless noted. "Status" is `active` unless superseded.
 ## D21 — Offline tests plus optional live smoke
 
 - **Decision:** Unit tests for segmentation/timing/QA/cache; 3 s synthetic video e2e with fake clients; `RUN_LIVE_SMOKE=1` gate for real hosted test.
-- **Result:** 18 passed, 1 skipped locally.
+- **Result:** 22 passed, 1 skipped locally (after adding audio-mix and sync tests).
 
 ## D22 — Sample run on user-provided `sample_data/English.mp4`
 
@@ -150,13 +150,31 @@ unless noted. "Status" is `active` unless superseded.
 
 - **Decision:** Add `python -m bodhan_dub.remix --out ./out [--langs hi,ta,bn]`.
 - **Method:** Read `report.json` (input path), `transcript.en.json` (VAD intervals), and `segments.<lang>.json` (translation, voice, style, fit); recover raw TTS WAVs from `out/.cache/speak`; re-apply fit; re-mix with deep ducking; re-mux with ffmpeg. Stages new MP4 via `os.replace`.
-- **Why:** No API calls needed, so no further budget/rate-limit risk. Subtitles and segment JSON remain unchanged.
-- **Note:** Complex fit decisions (LLM-condensed English) are preserved because the final translation is what was cached.
+- **Why:** No API calls needed, so no further budget/rate-limit risk.
+- **Note:** Complex fit decisions (LLM-condensed English) are preserved because the final translation is what was cached. As of D28 the remix may also rewrite segment JSON/SRT when starts are re-timed.
 
 ## D26 — Docs folder
 
 - **Decision:** Maintain `docs/DECISION_LOG.md` (this file), `docs/CAVEATS.md` and `docs/RUN_NOTES.md`.
 - **Why:** User requested a running record of decisions, caveats and solutions during the build.
+
+## D27 — Independent A/V sync verification
+
+- **Decision:** Add `sync.py` with (a) ffprobe stream start/duration alignment and (b) waveform speech-onset comparison at 10 ms resolution between source audio and the **speech-only bus**.
+- **Why:** The earlier `segment_sync_ms: 0` was derived from placement arithmetic and was tautological. The user asked whether sync was actually tested.
+- **Correction during test:** An initial measurement on the final mix detected the ducked original bed at the pre-roll edge as an early "onset" (a false −490 ms reading). `build_audio_track` now writes `speech_only.wav`; sync measurement reads that bus instead.
+
+## D28 — Onset-based re-timing (active)
+
+- **Decision:** Before synthesis, snap each segment start to the first speech frame in its allocated window (`retime_segments_to_onsets`), clamping against the previous segment's end to avoid overlap. Applied both in the normal pipeline and in `remix`; remix rewrites segment JSON and SRT when timings change.
+- **Why:** A long VAD interval split at 26 s landed in a 300 ms pause (`c002` at 29.2 s while source speech starts at 29.54 s), producing a genuine −340 ms lead. Proportional sentence allocation can create the same issue.
+- **Consequence:** `transcript.en.json` / `segments.<lang>.json` / SRT now carry re-timed starts; fit durations are recomputed from the adjusted windows.
+
+## D29 — Measured result on sample run
+
+- **Decision:** Re-ran the offline remix after D27–D28 and refreshed `report.json`.
+- **Result:** max onset offset 90 ms (hi), 70 ms (ta), 90 ms (bn); 26 segments measured; audio/video start delta 0 ms; duration delta 0.7 ms; all three MP4s 329.267 s. Skipped-window original speech remains ~32 dB down.
+- **Why:** Demonstrates the ±300 ms sync target is measured and met, not assumed.
 
 ---
 
