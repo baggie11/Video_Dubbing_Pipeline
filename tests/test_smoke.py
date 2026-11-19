@@ -104,6 +104,11 @@ def test_offline_smoke(tmp_path, monkeypatch):
     assert (settings.out / "hi" / "segments.hi.json").exists()
     assert (settings.out / "report.json").exists()
     assert result["languages"]["hi"]["dubbed_segments"] >= 1
+    hi = result["languages"]["hi"]
+    assert hi["sync_measured_segments"] >= 1
+    assert 0 <= hi["max_start_offset_ms"] <= 300
+    assert hi["stream_alignment"]["aligned"], hi["stream_alignment"]
+    assert result["quality_targets"]["segment_sync_ms"]["measured_segments"] >= 1
 
 
 @pytest.mark.skipif(os.environ.get("RUN_LIVE_SMOKE") != "1", reason="requires real keys and a 30 s clip")

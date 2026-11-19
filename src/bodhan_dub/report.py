@@ -96,7 +96,8 @@ class Report:
             "segment_sync_ms": {
                 "target": "<= 300",
                 "observed_max_ms": max((p.get("max_start_offset_ms", 0) for p in languages), default=0),
-                "note": "Start times are placed from VAD-derived source timestamps; offsets are measured after placement.",
+                "measured_segments": sum(p.get("sync_measured_segments", 0) for p in languages),
+                "note": "Source speech onset vs dubbed speech onset on the speech-only bus, measured with 10 ms frames after onset-based re-timing.",
             },
             "speed_change": {
                 "target": "0.85x - 1.20x",
@@ -117,11 +118,18 @@ class Report:
             },
             "total_length": {
                 "target": "+/- 100 ms",
-                "observed_delta_ms": round(max((abs(d - input_duration) * 1000 for d in durations), default=0), 1),
+                "observed_delta_ms": round(max(
+                    [abs(d - input_duration) * 1000 for d in durations]
+                    + [abs(p.get("stream_alignment", {}).get("duration_delta_ms", 0)) for p in languages]
+                    or [0]
+                ), 1),
+                "stream_start_delta_ms": round(max(
+                    (abs(p.get("stream_alignment", {}).get("start_delta_ms", 0)) for p in languages), default=0
+                ), 2),
             },
             "loudness": {
                 "target": "-16 LUFS +/- 1",
-                "note": "Speech bus is loudness-normalized before mixing; original non-speech audio is ducked.",
+                "note": "Speech bus is loudness-normalized before mixing; original speech is suppressed across all VAD speech windows.",
             },
             "runtime": {"target": "5 min video x 3 langs < 30 min", "elapsed_s": round(elapsed_s, 1)},
         }

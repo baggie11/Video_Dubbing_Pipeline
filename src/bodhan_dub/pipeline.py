@@ -31,6 +31,7 @@ from .media import (
 from .qa import assess
 from .report import Report, cost_breakdown
 from .segmentation import Chunk, Transcript, build_chunks, build_segments
+from .sync import measure_segment_sync, measure_stream_alignment, retime_segments_to_onsets
 from .timing import apply_fit, plan_fit
 from .vad import SpeechInterval, cluster_speakers, detect_speech, pitch_score
 from .voices import choose_voice, load_voice_overrides
@@ -133,6 +134,11 @@ def build_context(settings: Settings, logger: logging.Logger, clients: Clients, 
     labels_list = cluster_speakers(list(scores.values()))
     speaker_labels = {chunk.id: label for chunk, label in zip(chunks, labels_list)}
     transcript = build_segments(chunks, texts, speaker_labels, clients.llm, logger)
+    retimed = retime_segments_to_onsets(transcript.segments, audio, sr)
+    if retimed:
+        logger.info("segment starts snapped to speech onsets", extra={
+            "stage": "segment", "retimed": retimed,
+        })
     transcript_path = settings.out / "transcript.en.json"
     transcript_path.write_text(json.dumps(transcript.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     report.set_transcript(transcript.to_dict())
@@ -258,6 +264,20 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
     )
     video_out = mux_video(settings.input, mixed, lang_dir / f"video.{lang}.mp4", ctx.meta["duration"])
 
+    # Independent sync checks: waveform onsets and ffprobe stream alignment.
+    try:
+        dubbed_audio, dubbed_sr = read_wav(work / "speech_only.wav", target_sr=16000)
+        sync = measure_segment_sync(ctx.audio, ctx.sr, dubbed_audio, dubbed_sr, records)
+        alignment = measure_stream_alignment(video_out).to_dict()
+    except Exception as exc:  # pragma: no cover - diagnostic only
+        logger.warning("sync measurement failed", extra={"stage": "sync", "lang": lang, "error": str(exc)})
+        sync = {"measured": 0, "max_abs_ms": None, "mean_abs_ms": None, "skipped": [], "offsets_ms": []}
+        alignment = {"aligned": False, "error": str(exc)}
+    logger.info("sync measured", extra={
+        "stage": "sync", "lang": lang, "measured": sync["measured"],
+        "max_offset_ms": sync["max_abs_ms"], "stream_aligned": alignment.get("aligned"),
+    })
+
     qa_records = [r for r in records if r.get("qa")]
     cer_values = [r["qa"]["cer"] for r in qa_records]
     cost = cost_breakdown(usage["qa_audio_s"], usage["translation_tokens"], usage["tts_chars"])
@@ -275,7 +295,12 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
         "total_segments": len(records),
         "dubbed_segments": sum(1 for r in records if r["status"].startswith("ok")),
         "skipped_segments": sum(1 for r in records if r["status"] == "skipped"),
-        "max_start_offset_ms": 0,
+        "max_start_offset_ms": sync["max_abs_ms"] or 0,
+        "mean_start_offset_ms": sync["mean_abs_ms"] or 0,
+        "sync_measured_segments": sync["measured"],
+        "sync_offsets_ms": sync["offsets_ms"],
+        "sync_per_segment": sync["per_segment"],
+        "stream_alignment": alignment,
         "speed_violations": sum(1 for r in records if r.get("speed") and not (0.85 <= r["speed"] <= 1.20)),
         "mean_cer": round(sum(cer_values) / max(1, len(cer_values)), 4),
         "qa_passed": sum(1 for r in qa_records if r["qa"]["passed"]),

@@ -79,6 +79,9 @@ def build_audio_track(
             continue
         end = min(total_samples, pos + len(clip))
         speech[pos:end] += clip[: end - pos]
+    # Speech-only bus is written for sync measurement: the final mix also
+    # contains the ducked original bed, which would distort onset detection.
+    write_wav(work_dir / "speech_only.wav", speech, SR)
 
     bed = np.zeros(total_samples, dtype=np.float32)
     duck_windows = 0
