@@ -246,6 +246,25 @@ cache entries were aliased to the stable keys, so no further API spend was neede
 `pytest -q`: 30 passed, 1 skipped. `out_ta_deterministic_final/` is the current
 Tamil deliverable; `out_ta_single_voice/` remains the equivalent earlier deliverable.
 
+## Voice policy
+
+The final deterministic output used `voices.single_ta.yaml` because the source video has
+one presenter. That file is now an explicit opt-in preset, not the default behavior.
+
+Default behavior after D38:
+
+| Detected presenters | Voice behavior |
+| --- | --- |
+| One | One voice throughout; Anitha for Tamil by default, Arun with `--voice-gender male` |
+| Two | Automatic switching: lower-pitch speaker → Arun, higher-pitch speaker → Anitha |
+| Ambiguous single presenter | Separation guard collapses to one speaker and uses the preferred single voice |
+
+`report.json` records `speaker_count`, `voice_policy`, `voice_gender_choice` and
+`voices_used` per language. The web UI exposes a single-presenter voice dropdown.
+
+No MP4 was regenerated for the male or two-speaker policy because those voice clips are
+not present in the current cache and the Bodhan account remains over budget.
+
 ## Not done
 
 - hi/bn remain partially dubbed from the original run; a full-coverage rerun still needs additional credit.

@@ -10,6 +10,13 @@ dist/
 venv/
 .pytest_cache/
 out/
+out_ta_llm/
+out_ta_det_cached/
+out_ta_deterministic/
+out_ta_deterministic_final/
+out_ta_deterministic_v2/
+out_ta_refresh/
+out_ta_single_voice/
 web_outputs/
 outputs/*
 !outputs/.gitkeep

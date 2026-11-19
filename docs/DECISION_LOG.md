@@ -225,6 +225,13 @@ unless noted. "Status" is `active` unless superseded.
 - **Why:** Prevent omission, addition or paraphrasing in the planning stage while still allowing the LLM to propose better phrase boundaries.
 - **Consequence:** With the working model, the LLM produced 49 clause-level units and exhausted the budget through extra translation/speech calls. The final output uses `--no-llm` and the deterministic 13-unit split.
 
+## D38 — Voice policy by detected presenter count (active)
+
+- **Decision:** Two detected presenters switch automatically between the male and female library voices. One detected presenter uses a single voice, defaulting to Anitha for Tamil; `--voice-gender male` selects Arun instead.
+- **Why:** `voices.single_ta.yaml` forced Anitha even for genuine two-speaker videos. The desired behavior is automatic voice switching when the input actually contains male and female presenters, and one consistent voice when it does not.
+- **Implementation:** `speaker_count` flows from `cluster_speakers()` into `choose_voice()`. For one presenter, the pitch label is ignored and the user preference selects the voice. For two presenters, label 0 maps to male and label 1 to female. `report.json` records `speaker_count`, `voice_policy`, `voice_gender_choice` and `voices_used`.
+- **Consequence:** The default library already maps Tamil to Arun/Anitha, so no config file is needed for automatic switching. `voices.single_ta.yaml` remains an explicit force-single-voice preset. Switching to a male voice or two voices requires cached audio for that voice; otherwise new Indic-Speak calls and budget are needed.
+
 ---
 
 ## Open items

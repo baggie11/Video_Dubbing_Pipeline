@@ -138,10 +138,10 @@ python -m bodhan_dub \
   --input path/to/video.mp4 \
   --langs hi,ta,bn \
   --out ./out \
-  [--glossary glossary.yaml] [--voices voices.yaml] [--code-mixed]
+  [--glossary glossary.yaml] [--voices voices.yaml] [--code-mixed] [--voice-gender female|male]
 ```
 
-Optional flags: `--style`, `--max-workers`, `--no-llm`, `--cache-dir`, `--work-dir`, `--log-level`, `--keep-intermediate`, `--force`.
+Optional flags: `--style`, `--voice-gender`, `--max-workers`, `--no-llm`, `--cache-dir`, `--work-dir`, `--log-level`, `--keep-intermediate`, `--force`. `--voice-gender` selects the voice when only one presenter is detected; it defaults to `female` (Anitha for Tamil).
 
 If a run was partial (budget/rate limits) or you changed the audio mix, rebuild the MP4s **without any API calls** from the cached audio and segment metadata:
 
@@ -187,7 +187,7 @@ preserve:
 ```
 
 ```yaml
-# voices.yaml — speaker 0 is the lower-pitch cluster, 1 the higher-pitch cluster
+# voices.yaml — optional override; speaker 0 = lower-pitch/male, 1 = higher-pitch/female
 hi:
   male: Amit
   female: Kavya
@@ -200,7 +200,7 @@ speaker_1:
 
 Indic-Transcribe returns text only, with no word timestamps, and other ASR models are forbidden. Timing therefore comes from **VAD intervals and chunk boundaries**: speech windows are detected from the audio, chunks are transcribed, and each English sentence receives a sub-window proportional to its character count. Because chunk boundaries are placed on silence, non-speech stretches stay non-speech and are never narrated.
 
-Indic-Transcribe has no diarization. A coarse pitch proxy clusters segments into two groups; each group gets one consistent voice per language (male for the lower cluster, female for the higher), overridable with `voices.yaml`. Voices are never cloned or imitated.
+Indic-Transcribe has no diarization. A coarse pitch proxy clusters segments into up to two groups. If two presenters are detected, the lower-pitch group uses the male voice and the higher-pitch group uses the female voice automatically (for Tamil: Arun and Anitha). If only one presenter is detected, one voice is used throughout: Anitha for Tamil by default, or the voice selected with `--voice-gender`. A separation guard collapses ambiguous single-presenter pitch variation into one voice. Explicit per-speaker choices in `voices.yaml` still take precedence; `voices.single_ta.yaml` is an opt-in preset that forces Anitha regardless of detection. Voices are never cloned or imitated.
 
 If translated speech is more than 1.20× its slot, the LLM shortens the English source and the segment is re-translated and re-synthesized. Within 0.85×–1.20× the audio is time-stretched (pitch-preserving). Shorter audio is padded with silence rather than sped up. Every decision is logged.
 
