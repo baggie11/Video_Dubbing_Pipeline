@@ -8,26 +8,32 @@ This output is **AI-dubbed**. Indic-Speak uses a fixed library of consented voic
 
 ```mermaid
 flowchart LR
-  V[Input video<br/>MP4/MOV/MKV/WebM] --> F[ffmpeg<br/>probe + 16 kHz mono WAV]
-  F --> VAD[Energy VAD<br/>speech intervals + pitch proxy]
-  VAD --> CH[Chunk builder<br/>≤ 30 s, silence-aware]
-  CH --> STT[Indic-Transcribe<br/>BODHAN_TRANSCRIBE_KEY]
-  STT --> SEG[Segmenter<br/>LLM sentence split + proportional timings]
-  SEG --> GLOSS[Glossary builder<br/>LLM English terms + user YAML]
-  GLOSS --> LANG{Per-language workers<br/>parallel, isolated}
+    V["Input Video<br/>MP4 / MOV / MKV / WebM"]
+    F["FFmpeg<br/>Probe + 16 kHz Mono WAV"]
+    VAD["Energy VAD<br/>Speech Intervals + Pitch Proxy"]
+    CH["Chunk Builder<br/>≤ 30s, Silence-aware"]
+    STT["Indic-Transcribe<br/>BODHAN_TRANSCRIBE_KEY"]
+    SEG["Segmenter<br/>LLM Sentence Split + Proportional Timings"]
+    GLOSS["Glossary Builder<br/>LLM English Terms + User YAML"]
+    LANG{"Per-language Workers<br/>Parallel, Isolated"}
 
-  LANG --> TR[Indic-Translate<br/>BODHAN_TRANSLATE_KEY]
-  TR --> TTS[Indic-Speak<br/>BODHAN_SPEAK_KEY]
-  TTS --> FIT[Duration fit<br/>bounded stretch / condense / pad]
-  FIT --> QA[Back-transcribe + CER<br/>Indic-Transcribe]
-  QA --> MIX[Audio mix<br/>duck original bed, normalize -16 LUFS]
-  MIX --> MUX[ffmpeg mux + SRT + JSON]
-  MUX --> R[report.json]
+    TR["Indic-Translate<br/>BODHAN_TRANSLATE_KEY"]
+    TTS["Indic-Speak<br/>BODHAN_SPEAK_KEY"]
+    FIT["Duration Fit<br/>Bounded Stretch / Condense / Pad"]
+    QA["Back-transcribe + CER<br/>Indic-Transcribe"]
+    MIX["Audio Mix<br/>Duck Original Bed, Normalize -16 LUFS"]
+    MUX["FFmpeg Mux<br/>SRT + JSON"]
+    R["report.json"]
 
-  LLM[(OpenAI-compatible LLM<br/>LLM_BASE_URL / MODEL / KEY)] -.judgment only.-> SEG
-  LLM -.judgment only.-> GLOSS
-  LLM -.judgment only.-> FIT
-  LLM -.judgment only.-> QA
+    LLM[("OpenAI-compatible LLM<br/>LLM_BASE_URL / MODEL / KEY")]
+
+    V --> F --> VAD --> CH --> STT --> SEG --> GLOSS --> LANG
+    LANG --> TR --> TTS --> FIT --> QA --> MIX --> MUX --> R
+
+    LLM -. "Judgment only" .-> SEG
+    LLM -. "Judgment only" .-> GLOSS
+    LLM -. "Judgment only" .-> FIT
+    LLM -. "Judgment only" .-> QA
 ```
 
 | Stage | What it does |
