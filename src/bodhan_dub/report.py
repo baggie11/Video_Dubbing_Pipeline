@@ -29,10 +29,12 @@ def cost_breakdown(audio_seconds: float, tokens: int, tts_chars: int) -> dict[st
 
 
 class Report:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, job_id: str | None = None) -> None:
         self.path = settings.out / "report.json"
+        self.job_id = job_id or getattr(settings, "job_id", "")
         self.data: dict[str, Any] = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "job_id": self.job_id,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "run": {
                 "input": str(settings.input),
@@ -43,7 +45,20 @@ class Report:
                     "style": settings.style,
                     "voice_gender": settings.voice_gender,
                     "max_workers": settings.max_workers,
+                    "max_segment_workers": getattr(settings, "max_segment_workers", settings.max_workers),
                     "use_llm": settings.use_llm,
+                    "qa_mode": getattr(settings, "qa_mode", "selective"),
+                    "qa_sample_rate": getattr(settings, "qa_sample_rate", 0.25),
+                    "qa_sampling": getattr(settings, "qa_sampling", "stratified"),
+                    "resume": getattr(settings, "resume", False),
+                    "retry_on_qa_failure": getattr(settings, "retry_on_qa_failure", False),
+                    "segmentation": {
+                        "min_segment_s": getattr(settings, "min_segment_s", 1.0),
+                        "max_segment_s": getattr(settings, "max_segment_s", 12.0),
+                        "max_text_chars": getattr(settings, "max_text_chars", 180),
+                        "silence_threshold_s": getattr(settings, "segment_silence_threshold_s", 0.25),
+                        "boundary_padding_s": getattr(settings, "boundary_padding_s", 0.08),
+                    },
                 },
                 "status": "running",
             },
@@ -72,13 +87,26 @@ class Report:
         self.data["errors"].append(f"{type(exc).__name__}: {exc}")
         self.data["run"]["status"] = "failed"
 
-    def finish(self, settings: Settings, clients: Any, elapsed_s: float, *, logger: Any = None) -> dict[str, Any]:
+    def finish(
+        self,
+        settings: Settings,
+        clients: Any,
+        elapsed_s: float,
+        *,
+        ledger: Any = None,
+        logger: Any = None,
+    ) -> dict[str, Any]:
         stats = {
             "transcribe": clients.transcribe.stats.as_dict(),
             "translate": clients.translate.stats.as_dict(),
             "speak": clients.speak.stats.as_dict(),
         }
         self.data["api_usage"] = stats
+        ledger = ledger if ledger is not None else getattr(clients, "ledger", None)
+        if ledger is not None:
+            self.data["api_accounting"] = ledger.summary()
+        else:  # compatibility with mocked clients in offline tests
+            self.data["api_accounting"] = {"totals": {}, "operations": {}, "events": []}
         total_audio = stats["transcribe"]["audio_seconds"]
         total_tokens = stats["translate"]["translated_tokens"]
         total_chars = stats["speak"]["tts_chars"]
@@ -111,11 +139,13 @@ class Report:
                 "skipped": sum(p.get("skipped_segments", 0) for p in languages),
             },
             "content_fidelity": {
-                "target": "CER reported for every segment",
+                "target": "ASR QA on flagged and sampled segments; audio integrity on all",
                 "mean_cer": round(
                     sum(p.get("mean_cer", 0) for p in languages) / max(1, len(languages)), 4
                 ),
-                "note": "Indic-Transcribe back-transcription of each dubbed clip vs the Indic-Translate output.",
+                "asr_qa_calls": sum(p.get("qa_calls", 0) for p in languages),
+                "asr_qa_skipped": sum(p.get("qa_skipped", 0) for p in languages),
+                "note": "Level-1 validation runs on every segment. Indic-Transcribe QA is selected by full/selective/off policy.",
             },
             "total_length": {
                 "target": "+/- 100 ms",
@@ -133,6 +163,34 @@ class Report:
                 "note": "Speech bus is loudness-normalized before mixing; original speech is suppressed across all VAD speech windows.",
             },
             "runtime": {"target": "5 min video x 3 langs < 30 min", "elapsed_s": round(elapsed_s, 1)},
+        }
+
+        totals = self.data.get("api_accounting", {}).get("totals", {})
+        operations = self.data.get("api_accounting", {}).get("operations", {})
+        total_segments = sum(p.get("total_segments", 0) for p in languages)
+        failed_segments = sum(p.get("skipped_segments", 0) for p in languages)
+        avg_segment_time = sum(p.get("avg_segment_processing_s", 0) for p in languages) / max(1, len(languages))
+        qa_calls = sum(p.get("qa_calls", 0) for p in languages)
+        qa_failed = sum(p.get("qa_failed", 0) for p in languages)
+        input_minutes = max(0.0, float(self.data["input_video"].get("duration") or 0)) / 60.0
+        total_cost = float(self.data["cost"].get("total_inr") or 0)
+        self.data["job_summary"] = {
+            "source_asr_calls": operations.get("source_transcribe", {}).get("provider_requests", 0),
+            "qa_asr_calls": operations.get("qa_transcribe", {}).get("provider_requests", 0),
+            "translation_calls": operations.get("translation", {}).get("provider_requests", 0),
+            "tts_calls": operations.get("tts", {}).get("provider_requests", 0),
+            "retry_attempts": totals.get("retries", 0),
+            "cache_hits": totals.get("cache_hits", 0),
+            "cache_misses": totals.get("cache_misses", 0),
+            "cache_hit_ratio": totals.get("cache_hit_ratio", 0),
+            "retry_rate": totals.get("retry_rate", 0),
+            "segment_failure_rate": round(failed_segments / max(1, total_segments), 4),
+            "qa_failure_rate": round(qa_failed / max(1, qa_calls), 4),
+            "avg_segment_processing_s": round(avg_segment_time, 3),
+            "total_api_cost_inr": total_cost,
+            "processing_duration_s": round(elapsed_s, 3),
+            "cost_per_video_minute_inr": round(total_cost / max(input_minutes, 1e-6), 4),
+            "cost_per_target_language_inr": round(total_cost / max(1, len(languages)), 4),
         }
         self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
         if logger:

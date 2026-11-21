@@ -265,6 +265,22 @@ Default behavior after D38:
 No MP4 was regenerated for the male or two-speaker policy because those voice clips are
 not present in the current cache and the Bodhan account remains over budget.
 
+## Productionization refresh (no live API calls)
+
+The pipeline was hardened without calling Bodhan or LLM endpoints. All verification was done with mocked clients and synthetic videos.
+
+| Change | Result |
+| --- | --- |
+| Stage-specific retries | Translation, TTS, source ASR and QA ASR retry independently. A TTS failure reuses the translation; a QA failure no longer repeats TTS. |
+| Selective QA | Level-1 validation runs on every clip; default ASR QA checks flagged segments plus a 25% deterministic sample. |
+| Sentence-aware segmentation | Short fragments merge, overlong sentences split, and boundaries prefer VAD silence gaps. Deterministic `--no-llm` remains default. |
+| Versioned cache | Full SHA-256 keys, metadata sidecars, per-key locks, atomic writes and legacy-key reads. Failed/incomplete outputs are not cached. |
+| Bounded concurrency | Per-language segment workers with preserved output order and a shared provider semaphore. |
+| Resume | `out/.state/<job-id>.json` tracks segment stages; `--resume` reuses completed stages and artifacts. |
+| Accounting | `api_accounting` and `job_summary` distinguish logical operations, provider requests, billable calls, retries and cache hits. |
+
+Automated suite after the change: `51 passed, 1 skipped`. No MP4 was regenerated and no credit was spent. The final deliverable remains `out_ta_deterministic_final/`.
+
 ## Not done
 
 - hi/bn remain partially dubbed from the original run; a full-coverage rerun still needs additional credit.

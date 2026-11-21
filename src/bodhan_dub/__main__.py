@@ -29,12 +29,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Voice to use when only one presenter is detected (default: female/Anitha for Tamil)",
     )
     parser.add_argument("--max-workers", type=int, default=4, help="Concurrent API calls / languages")
+    parser.add_argument("--max-segment-workers", type=int, default=4, help="Concurrent segment workers per language")
     parser.add_argument("--no-llm", action="store_true", help="Use deterministic fallbacks only")
+    parser.add_argument(
+        "--qa-mode", choices=("full", "selective", "off"), default="selective",
+        help="ASR back-transcription policy (default: selective)",
+    )
+    parser.add_argument("--qa-sample-rate", type=float, default=0.25, help="Fraction of segments for selective ASR QA")
+    parser.add_argument("--qa-sampling", choices=("stratified", "random"), default="stratified")
+    parser.add_argument("--qa-seed", type=int, default=0, help="Seed for deterministic QA sampling")
+    parser.add_argument(
+        "--retry-on-qa-failure", action="store_true",
+        help="Regenerate a segment after ASR QA failure (off by default to avoid repeating TTS)",
+    )
+    parser.add_argument("--max-transcribe-attempts", type=int, default=2)
+    parser.add_argument("--max-translate-attempts", type=int, default=2)
+    parser.add_argument("--max-synth-attempts", type=int, default=2)
+    parser.add_argument("--retry-base-delay", type=float, default=0.5)
+    parser.add_argument("--retry-max-delay", type=float, default=8.0)
+    parser.add_argument("--min-segment-s", type=float, default=1.0)
+    parser.add_argument("--max-segment-s", type=float, default=12.0)
+    parser.add_argument("--max-text-chars", type=int, default=180)
+    parser.add_argument("--silence-threshold-s", type=float, default=0.25)
+    parser.add_argument("--boundary-padding-s", type=float, default=0.08)
     parser.add_argument("--cache-dir", help="Directory for cached paid API responses")
     parser.add_argument("--work-dir", help="Directory for intermediate audio")
     parser.add_argument("--log-level", default="INFO", help="DEBUG, INFO, WARNING, ERROR")
     parser.add_argument("--keep-intermediate", action="store_true", help="Keep intermediate WAV files")
     parser.add_argument("--force", action="store_true", help="Ignore existing cache entries")
+    parser.add_argument("--resume", action="store_true", help="Resume an interrupted job without repeating completed stages")
+    parser.add_argument("--job-id", help="Stable job ID used for state and accounting")
     parser.add_argument("--web", action="store_true", help="Launch the web UI instead of running a job")
     parser.add_argument("--host", default="127.0.0.1", help="Web UI host")
     parser.add_argument("--port", type=int, default=8000, help="Web UI port")
@@ -59,12 +83,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         style=args.style,
         voice_gender=args.voice_gender,
         max_workers=args.max_workers,
+        max_segment_workers=args.max_segment_workers,
+        qa_mode=args.qa_mode,
+        qa_sample_rate=args.qa_sample_rate,
+        qa_sampling=args.qa_sampling,
+        qa_seed=args.qa_seed,
+        retry_on_qa_failure=args.retry_on_qa_failure,
+        max_transcribe_attempts=args.max_transcribe_attempts,
+        max_translate_attempts=args.max_translate_attempts,
+        max_synth_attempts=args.max_synth_attempts,
+        retry_base_delay_s=args.retry_base_delay,
+        retry_max_delay_s=args.retry_max_delay,
+        min_segment_s=args.min_segment_s,
+        max_segment_s=args.max_segment_s,
+        max_text_chars=args.max_text_chars,
+        segment_silence_threshold_s=args.silence_threshold_s,
+        boundary_padding_s=args.boundary_padding_s,
         cache_dir=args.cache_dir,
         work_dir=args.work_dir,
         use_llm=not args.no_llm,
         log_level=args.log_level,
         keep_intermediate=args.keep_intermediate,
         force=args.force,
+        resume=args.resume,
+        job_id=args.job_id or "",
     )
     result = run_pipeline(settings)
     summary = {

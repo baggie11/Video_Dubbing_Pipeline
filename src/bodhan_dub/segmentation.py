@@ -1,4 +1,8 @@
-"""Chunking, sentence segmentation and timestamp allocation (unit-testable)."""
+"""Chunking, sentence segmentation and timestamp allocation (unit-testable).
+
+The default path is deterministic and sentence-aware. The LLM splitter remains
+available as an explicit experimental override; it is never used by default.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,27 @@ from .config import CHUNK_TARGET_S, MAX_TRANSCRIBE_WINDOW_S
 from .vad import SpeechInterval
 
 SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?।])\s+|\s*[;]\s+|\n+")
+CLAUSE_BOUNDARY = re.compile(r"(?<=[,])\s+|\s+\b(?:and|but|while|although|because|so)\b\s+", flags=re.I)
+
+
+@dataclass(frozen=True)
+class SegmentationConfig:
+    min_duration_s: float = 1.0
+    max_duration_s: float = 12.0
+    max_chars: int = 180
+    min_chars: int = 12
+    silence_threshold_s: float = 0.25
+    boundary_padding_s: float = 0.08
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> "SegmentationConfig":
+        return cls(
+            min_duration_s=getattr(settings, "min_segment_s", 1.0),
+            max_duration_s=getattr(settings, "max_segment_s", 12.0),
+            max_chars=getattr(settings, "max_text_chars", 180),
+            silence_threshold_s=getattr(settings, "segment_silence_threshold_s", 0.25),
+            boundary_padding_s=getattr(settings, "boundary_padding_s", 0.08),
+        )
 
 
 @dataclass(frozen=True)
@@ -26,8 +51,10 @@ class Chunk:
         return self.end - self.start
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "start": round(self.start, 3), "end": round(self.end, 3),
-                "intervals": [i.to_dict() for i in self.intervals]}
+        return {
+            "id": self.id, "start": round(self.start, 3), "end": round(self.end, 3),
+            "intervals": [i.to_dict() for i in self.intervals],
+        }
 
 
 @dataclass
@@ -51,12 +78,14 @@ class Segment:
 class Transcript:
     segments: list[Segment] = field(default_factory=list)
     chunks: list[Chunk] = field(default_factory=list)
+    config: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
             "language": "en",
             "segments": [s.to_dict() for s in self.segments],
             "chunks": [c.to_dict() for c in self.chunks],
+            "segmentation": self.config,
         }
 
 
@@ -112,27 +141,83 @@ def build_chunks(
     return chunks
 
 
-def split_sentences(text: str) -> list[str]:
+def split_sentences(text: str, *, min_chars: int = 12) -> list[str]:
     text = text.strip()
     if not text:
         return []
     pieces = [piece.strip() for piece in SENTENCE_BOUNDARY.split(text) if piece.strip()]
     merged: list[str] = []
     for piece in pieces:
-        if merged and len(piece) < 12:
+        if merged and len(piece) < min_chars:
             merged[-1] = f"{merged[-1]} {piece}"
         else:
             merged.append(piece)
     return merged or [text]
 
 
+def merge_short_pieces(pieces: list[str], *, min_chars: int, max_chars: int) -> list[str]:
+    """Combine unnecessarily short adjacent sentences without exceeding max_chars."""
+    merged: list[str] = []
+    for piece in pieces:
+        if merged and (len(piece) < min_chars or len(merged[-1]) < min_chars):
+            candidate = f"{merged[-1]} {piece}"
+            if len(candidate) <= max_chars:
+                merged[-1] = candidate
+                continue
+        merged.append(piece)
+    return merged
+
+
+def split_long_pieces(pieces: list[str], *, max_chars: int) -> list[str]:
+    """Split overlong sentences at clause boundaries, then on word groups."""
+    output: list[str] = []
+    for piece in pieces:
+        if len(piece) <= max_chars:
+            output.append(piece)
+            continue
+        clauses = [clause.strip() for clause in CLAUSE_BOUNDARY.split(piece) if clause.strip()]
+        buffer = ""
+        for clause in clauses:
+            candidate = f"{buffer} {clause}".strip()
+            if buffer and len(candidate) > max_chars:
+                output.append(buffer)
+                buffer = clause
+            else:
+                buffer = candidate
+            while len(buffer) > max_chars:
+                words = buffer.split()
+                cut = 0
+                length = 0
+                for index, word in enumerate(words, start=1):
+                    next_length = length + len(word) + (1 if length else 0)
+                    if next_length > max_chars and length:
+                        cut = index - 1
+                        break
+                    length = next_length
+                    cut = index
+                cut = max(1, cut)
+                output.append(" ".join(words[:cut]))
+                buffer = " ".join(words[cut:])
+        if buffer:
+            output.append(buffer)
+    return output
+
+
 def _token_count(text: str) -> int:
     return len(re.findall(r"\w+", text, flags=re.UNICODE))
 
 
-def llm_split(text: str, llm: LLMClient, logger: logging.Logger, segment_id: str = "") -> list[str]:
+def llm_split(
+    text: str,
+    llm: LLMClient,
+    logger: logging.Logger,
+    segment_id: str = "",
+    *,
+    config: SegmentationConfig | None = None,
+) -> list[str]:
     """Let the LLM segment English text, with a strict content-coverage check."""
-    fallback = split_sentences(text)
+    config = config or SegmentationConfig()
+    fallback = split_sentences(text, min_chars=config.min_chars)
     if not text.strip() or not llm.enabled:
         return fallback
     system = (
@@ -156,22 +241,66 @@ def llm_split(text: str, llm: LLMClient, logger: logging.Logger, segment_id: str
     return cleaned
 
 
-def allocate_timings(start: float, end: float, pieces: list[str]) -> list[tuple[float, float]]:
-    """Allocate a chunk window across its pieces proportional to character count."""
+def _speech_boundaries(
+    start: float,
+    end: float,
+    intervals: tuple[SpeechInterval, ...],
+    silence_threshold_s: float,
+    padding_s: float,
+) -> list[float]:
+    """Return usable wall-clock boundaries derived from VAD gaps."""
+    clipped = [
+        (max(start, float(i.start)), min(end, float(i.end)))
+        for i in intervals
+        if min(end, float(i.end)) > max(start, float(i.start))
+    ]
+    clipped.sort()
+    boundaries: list[float] = []
+    for index in range(len(clipped) - 1):
+        gap_start, gap_end = clipped[index][1], clipped[index + 1][0]
+        if 0 < gap_end - gap_start <= silence_threshold_s:
+            candidate = (gap_start + gap_end) / 2.0
+            candidate = max(gap_start + padding_s, min(gap_end - padding_s, candidate))
+            if start + 0.01 < candidate < end - 0.01:
+                boundaries.append(candidate)
+    return boundaries
+
+
+def allocate_timings(
+    start: float,
+    end: float,
+    pieces: list[str],
+    *,
+    intervals: tuple[SpeechInterval, ...] | list[SpeechInterval] | None = None,
+    silence_threshold_s: float = 0.25,
+    boundary_padding_s: float = 0.08,
+) -> list[tuple[float, float]]:
+    """Allocate a chunk window across pieces, preferring VAD silence boundaries."""
     if not pieces:
         return []
     total = max(1e-6, end - start)
     weights = [float(max(1, len(piece))) for piece in pieces]
     weight_sum = float(sum(weights))
-    allocated: list[tuple[float, float]] = []
+    gaps = _speech_boundaries(start, end, tuple(intervals or ()), silence_threshold_s, boundary_padding_s)
+
+    internal: list[float] = []
     cursor = start
-    for index, weight in enumerate(weights):
-        if index == len(weights) - 1:
-            piece_end = end
-        else:
-            piece_end = min(end, cursor + total * weight / weight_sum)
-        allocated.append((round(cursor, 3), round(piece_end, 3)))
-        cursor = piece_end
+    for weight in weights[:-1]:
+        candidate = min(end, cursor + total * weight / weight_sum)
+        if gaps:
+            nearest = min(gaps, key=lambda value: abs(value - candidate))
+            if abs(nearest - candidate) <= max(silence_threshold_s, 0.35):
+                candidate = nearest
+        candidate = max(cursor + 1e-3, min(end - 1e-3, candidate))
+        internal.append(candidate)
+        cursor = candidate
+
+    allocated: list[tuple[float, float]] = []
+    piece_start = start
+    for index, boundary in enumerate(internal):
+        allocated.append((round(piece_start, 3), round(boundary, 3)))
+        piece_start = boundary
+    allocated.append((round(piece_start, 3), round(end, 3)))
     return allocated
 
 
@@ -181,19 +310,35 @@ def build_segments(
     speaker_labels: dict[str, int],
     llm: LLMClient,
     logger: logging.Logger,
+    *,
+    config: SegmentationConfig | None = None,
 ) -> Transcript:
+    config = config or SegmentationConfig()
     segments: list[Segment] = []
     for chunk in transcript_chunks:
         text = texts.get(chunk.id, "").strip()
         if not text:
             logger.warning("empty transcript for chunk; skipping", extra={"stage": "segment", "chunk_id": chunk.id})
             continue
-        pieces = llm_split(text, llm, logger, segment_id=chunk.id)
-        timings = allocate_timings(chunk.start, chunk.end, pieces)
+        pieces = llm_split(text, llm, logger, segment_id=chunk.id, config=config)
+        pieces = merge_short_pieces(pieces, min_chars=config.min_chars, max_chars=config.max_chars)
+        pieces = split_long_pieces(pieces, max_chars=config.max_chars)
+        timings = allocate_timings(
+            chunk.start, chunk.end, pieces,
+            intervals=chunk.intervals,
+            silence_threshold_s=config.silence_threshold_s,
+            boundary_padding_s=config.boundary_padding_s,
+        )
         speaker = speaker_labels.get(chunk.id, 0)
         for index, (piece, (start, end)) in enumerate(zip(pieces, timings), start=1):
             segments.append(Segment(
                 id=f"{chunk.id}_s{index:02d}", chunk_id=chunk.id,
                 start=start, end=end, text=piece, speaker=speaker,
             ))
-    return Transcript(segments=segments, chunks=transcript_chunks)
+    return Transcript(
+        segments=segments, chunks=transcript_chunks,
+        config={
+            "strategy": "sentence_aware_deterministic" if not llm.enabled else "llm_optional",
+            **config.__dict__,
+        },
+    )

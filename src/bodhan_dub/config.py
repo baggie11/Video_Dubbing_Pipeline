@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -128,15 +129,38 @@ class Settings:
     style: str | None = None
     voice_gender: str = "female"
     max_workers: int = 4
+    max_segment_workers: int = 4
+    # Transport-level attempts inside each Bodhan client.
+    max_transcribe_retries: int = 4
     max_translate_retries: int = 4
     max_synth_retries: int = 3
+    # Stage-level logical retries; kept independent from transport retries.
+    max_transcribe_attempts: int = 2
+    max_translate_attempts: int = 2
+    max_synth_attempts: int = 2
     max_seg_attempts: int = 3
+    retry_base_delay_s: float = 0.5
+    retry_max_delay_s: float = 8.0
+    # Optional selective QA.
+    qa_mode: str = "selective"
+    qa_sample_rate: float = 0.25
+    qa_sampling: str = "stratified"
+    qa_seed: int = 0
+    retry_on_qa_failure: bool = False
+    # Deterministic sentence-aware segmentation.
+    min_segment_s: float = 1.0
+    max_segment_s: float = 12.0
+    max_text_chars: int = 180
+    segment_silence_threshold_s: float = 0.25
+    boundary_padding_s: float = 0.08
     cache_dir: Path | None = None
     work_dir: Path | None = None
     use_llm: bool = True
     log_level: str = "INFO"
     keep_intermediate: bool = False
     force: bool = False
+    resume: bool = False
+    job_id: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -162,6 +186,27 @@ class Settings:
         if self.voice_gender not in {"female", "male"}:
             raise ValueError(f"Unsupported voice gender {self.voice_gender!r}. Choose from: female, male")
         self.max_workers = max(1, int(self.max_workers))
+        self.max_segment_workers = max(1, int(self.max_segment_workers))
+        for field_name in (
+            "max_transcribe_retries", "max_translate_retries", "max_synth_retries",
+            "max_transcribe_attempts", "max_translate_attempts", "max_synth_attempts",
+            "max_seg_attempts",
+        ):
+            setattr(self, field_name, max(1, int(getattr(self, field_name))))
+        self.retry_base_delay_s = max(0.0, float(self.retry_base_delay_s))
+        self.retry_max_delay_s = max(self.retry_base_delay_s, float(self.retry_max_delay_s))
+        if self.qa_mode not in {"full", "selective", "off"}:
+            raise ValueError(f"Unsupported QA mode {self.qa_mode!r}. Choose from: full, selective, off")
+        if self.qa_sampling not in {"stratified", "random"}:
+            raise ValueError(f"Unsupported QA sampling {self.qa_sampling!r}. Choose from: stratified, random")
+        self.qa_sample_rate = min(1.0, max(0.0, float(self.qa_sample_rate)))
+        self.qa_seed = int(self.qa_seed)
+        self.min_segment_s = max(0.1, float(self.min_segment_s))
+        self.max_segment_s = max(self.min_segment_s, float(self.max_segment_s))
+        self.max_text_chars = max(20, int(self.max_text_chars))
+        self.segment_silence_threshold_s = max(0.0, float(self.segment_silence_threshold_s))
+        self.boundary_padding_s = max(0.0, float(self.boundary_padding_s))
+        self.job_id = str(self.job_id or uuid.uuid4().hex[:12])
         self.out.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)

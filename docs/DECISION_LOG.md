@@ -232,6 +232,55 @@ unless noted. "Status" is `active` unless superseded.
 - **Implementation:** `speaker_count` flows from `cluster_speakers()` into `choose_voice()`. For one presenter, the pitch label is ignored and the user preference selects the voice. For two presenters, label 0 maps to male and label 1 to female. `report.json` records `speaker_count`, `voice_policy`, `voice_gender_choice` and `voices_used`.
 - **Consequence:** The default library already maps Tamil to Arun/Anitha, so no config file is needed for automatic switching. `voices.single_ta.yaml` remains an explicit force-single-voice preset. Switching to a male voice or two voices requires cached audio for that voice; otherwise new Indic-Speak calls and budget are needed.
 
+## D39 — Stage-specific retries and accounting
+
+- **Decision:** Translation, speech synthesis, source ASR and QA ASR each have their own retry budget. A failed TTS call retries only TTS with the already cached translation; a failed QA call never repeats translation or TTS by default.
+- **Why:** The old segment loop repeated all successful stages when any later stage failed, inflating cost and obscuring which provider operation actually failed.
+- **Implementation:** `retries.stage_retry()` classifies retryable vs terminal errors, honours `Retry-After`, and emits `ApiEvent` records through `accounting.CostLedger`. Transport retries remain inside the Bodhan clients; logical stage retries are separate and configurable.
+- **Consequence:** `--max-translate-attempts`, `--max-synth-attempts`, `--max-transcribe-attempts`, `--retry-base-delay` and `--retry-max-delay` are independent knobs. `--retry-on-qa-failure` is an opt-in for the old regenerate-on-QA-failure behavior.
+
+## D40 — Level-1 audio validation plus selective QA
+
+- **Decision:** Every generated clip passes cheap file/duration/silence/clipping/truncation checks. Paid ASR back-transcription is applied to `full`, `selective` or `off` policy.
+- **Why:** Audio integrity checks cannot verify semantic fidelity, but they catch most bad synthesis outputs without an extra Indic-Transcribe call.
+- **Implementation:** `audio_validation.validate_audio_file()` and `qa.qa_plan()`. Selective mode checks validation failures, synthesis metadata flags and a deterministic stratified or random sample.
+- **Consequence:** Default production mode is `selective` with 25% sampling. `full` remains available for evaluation; `off` retains level-1 checks. QA records expected text, back-transcript, CER, similarity, repetition, length ratio, status and reason.
+
+## D41 — Deterministic sentence-aware segmentation
+
+- **Decision:** Deterministic segmentation now merges short fragments, splits overlong sentences and snaps piece boundaries to the nearest VAD silence gap.
+- **Why:** The old character-proportional split could cut sentences unnecessarily and produced avoidable dubbing units. LLM splitting caused 49 units for the sample and is not a default.
+- **Implementation:** `segmentation.SegmentationConfig`, `merge_short_pieces()`, `split_long_pieces()` and VAD-aware `allocate_timings()`. All limits are CLI-configurable.
+- **Consequence:** `--no-llm` keeps the deterministic path; the optional LLM splitter remains validated by token coverage.
+
+## D42 — Versioned content-addressed caching
+
+- **Decision:** Cache keys are full SHA-256 values including operation, model/version and relevant parameters; metadata sidecars record version, timestamp and payload hash. Legacy 24-character entries remain readable.
+- **Why:** Duplicate concurrent requests and partial/failed outputs could otherwise become cache entries, and model/config changes must invalidate old results.
+- **Implementation:** `clients.Cache` uses per-key locks and atomic temp-file replacement. Empty translations/transcripts and invalid WAV bytes are never cached.
+- **Consequence:** Cache hits, misses and billable calls are counted separately from logical operations in `report.json`.
+
+## D43 — Bounded segment concurrency with preserved order
+
+- **Decision:** After the shared source transcript exists, each language processes segments with bounded workers, then assembles placements in original segment order.
+- **Why:** The previous design parallelized only languages; a single-language run was serial even though segments are independent.
+- **Implementation:** `run_language()` uses a `ThreadPoolExecutor` per language while keeping the existing provider semaphore. Failed segments are isolated and recorded individually.
+- **Consequence:** `--max-segment-workers` controls segment concurrency without overwhelming the API.
+
+## D44 — Persistent job state and resume
+
+- **Decision:** Job and segment states are persisted under `out/.state/<job-id>.json` with transitions `PENDING → TRANSCRIBED → SYNTHESIZED → VALIDATED → COMPLETED` plus `FAILED`/`QA_FAILED`.
+- **Why:** Interrupted jobs previously had to restart from scratch even when paid stages had already succeeded.
+- **Implementation:** `state.JobState` is thread-safe and atomically written. `--resume` loads prior state; completed translations, fitted audio and QA results are reused when their artifacts still exist.
+- **Consequence:** Default cleanup removes `.work`, so resume is best used with `--keep-intermediate` or `--resume` on the first run. Even without artifacts, the content cache avoids new paid calls.
+
+## D45 — Rich API accounting and job summary
+
+- **Decision:** Every operation records job ID, segment ID, target language, provider, model, attempt, input/output size, latency, cost, cache hit/miss, provider-request flag, billable flag and success/failure.
+- **Why:** Aggregate counters could not distinguish logical operations, actual provider requests, retries and billable calls.
+- **Implementation:** `accounting.CostLedger` and `report.Report.job_summary` provide per-operation totals, cache hit ratio, retry rate, segment/QA failure rates, cost per video minute and cost per target language.
+- **Consequence:** Existing `api_usage` counters remain for backward compatibility; `api_accounting` is the detailed source of truth.
+
 ---
 
 ## Open items

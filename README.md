@@ -13,23 +13,32 @@ flowchart LR
     VAD["Energy VAD<br/>Speech Intervals + Pitch Proxy"]
     CH["Chunk Builder<br/>≤ 30s, Silence-aware"]
     STT["Indic-Transcribe<br/>BODHAN_TRANSCRIBE_KEY"]
-    SEG["Segmenter<br/>Punctuation Split + Optional LLM<br/>Proportional Timings"]
+    SEG["Segmenter<br/>Sentence-aware Deterministic<br/>Optional LLM, VAD-snapped Timings"]
+    IR["Shared Intermediate<br/>transcript.en.json + Segment IDs"]
     GLOSS["Glossary Builder<br/>Regex/LLM English Terms + User YAML"]
     VOICE["Voice Policy<br/>Presenter Count + User Choice"]
-    LANG{"Per-language Workers<br/>Parallel, Isolated"}
+    STATE["Job State<br/>Per-segment Resume"]
+    LANG{"Per-language Workers<br/>Bounded Segment Concurrency"}
 
-    TR["Indic-Translate<br/>BODHAN_TRANSLATE_KEY"]
-    TTS["Indic-Speak<br/>BODHAN_SPEAK_KEY"]
+    TR["Indic-Translate<br/>Stage Retry + Cache<br/>BODHAN_TRANSLATE_KEY"]
+    TTS["Indic-Speak<br/>Stage Retry + Audio Validation<br/>BODHAN_SPEAK_KEY"]
     FIT["Duration Fit<br/>Bounded Stretch / Condense / Pad"]
-    QA["Back-transcribe + Rule-based CER<br/>Indic-Transcribe"]
+    QA["Level-1 Audio Check<br/>+ Selective ASR QA + Rule-based CER"]
     MIX["Audio Mix<br/>Duck Original Speech, Normalize Dubs"]
     MUX["FFmpeg Mux<br/>SRT + JSON"]
-    R["report.json"]
+    ACC["ApiEvent Ledger<br/>Cache / Retry / Cost"]
+    R["report.json + job_summary"]
 
     LLM[("OpenAI-compatible LLM<br/>LLM_BASE_URL / MODEL / KEY")]
 
-    V --> F --> VAD --> CH --> STT --> SEG --> GLOSS --> VOICE --> LANG
+    V --> F --> VAD --> CH --> STT --> SEG --> IR --> GLOSS --> VOICE --> STATE --> LANG
     LANG --> TR --> TTS --> FIT --> QA --> MIX --> MUX --> R
+    STATE -. "Resume" .-> LANG
+    TR -. "events" .-> ACC
+    TTS -. "events" .-> ACC
+    STT -. "events" .-> ACC
+    QA -. "events" .-> ACC
+    ACC --> R
 
     LLM -. "Optional split" .-> SEG
     LLM -. "Term extraction" .-> GLOSS
@@ -43,10 +52,10 @@ flowchart LR
 | VAD | Adaptive energy detector with hysteresis returns speech intervals; a spectral-centroid/ZCR proxy feeds 2-way speaker clustering with a separation guard. |
 | Chunking | Intervals are packed into ≤ 26 s chunks (hard cap 30 s), split at silence gaps, never mid-word. |
 | Transcribe | Each chunk goes to Indic-Transcribe with `language=en`; results are content-addressed in `.cache/transcribe` by language and WAV bytes. |
-| Segmentation | Punctuation splitting is the default. If the LLM is enabled, it may re-split English chunk text; a strict token-coverage check falls back to punctuation splitting. Timestamps are allocated by character count inside the chunk window and snapped to speech onsets. |
+| Segmentation | Deterministic sentence-aware splitting is the default. It merges short fragments, splits overlong sentences, prefers VAD silence boundaries and snaps starts to speech onsets. The optional LLM splitter is validated by token coverage and falls back to the deterministic path. |
 | Glossary | Deterministic regex extraction finds names/acronyms/numbers/units; the optional LLM can propose terms; user YAML can add more. Hints are sorted before use so cache keys are stable. Only English source text is annotated. |
 | Voice policy | Two detected presenters switch automatically between male and female library voices; one presenter uses one voice, defaulting to Anitha for Tamil. |
-| Per language | Translation → synthesis → timing fit → rule-based QA, with per-segment retries and per-language failure isolation. |
+| Per language | Bounded segment workers run translation → synthesis → level-1 audio validation → selective ASR QA → timing fit. Each stage has its own retry budget. A failed stage never repeats a successful earlier stage; languages and segments are isolated. |
 | Mix/mux | Dubbed clips are normalized to −16 LUFS as a group and placed at source timestamps. The original bed is kept at 0.7 gain for music/effects, but **every source speech window** (including skipped segments) is ducked to ≈−33 dB with 150 ms padded cross-fades. The mix is peak-limited before muxing. |
 
 ## Workflow
@@ -55,37 +64,30 @@ flowchart LR
 flowchart TD
   A[Start] --> B[Probe + extract audio]
   B --> C[VAD → chunks]
-  C --> D[Indic-Transcribe per chunk]
-  D --> E{Transcript OK?}
-  E -- no --> D
-  E -- yes --> F[Punctuation split<br/>optional LLM re-split]
-  F --> G[Glossary: regex/optional LLM + YAML]
-  G --> H[Language worker]
-  H --> I[Indic-Translate segment]
-  I --> J{truncated?}
-  J -- yes --> K[Retry with larger max_output_tokens]
-  K --> I
-  J -- no --> L[Indic-Speak segment]
-  L --> M{Duration fit}
-  M -- "speech > 1.20x slot" --> N[70% ENGLISH truncation<br/>or optional LLM condense → retranslate → re-synth]
-  N --> L
-  M -- "0.85x–1.20x" --> O[Time-stretch to slot]
-  M -- "short" --> P[Pad with silence]
-  O --> Q[Back-transcribe with Indic-Transcribe]
-  P --> Q
-  Q --> R{QA: CER / repeat / omission}
-  R -- fail --> S{attempts left?}
-  S -- yes --> N
-  S -- no --> T[Accept with QA flag]
-  R -- pass --> U[Place on timeline]
-  T --> U
-  U --> V[Mix + loudness + mux + SRT]
-  V --> W{All languages done?}
-  W -- no --> H
-  W -- yes --> X[report.json + exit code]
+  C --> D[Indic-Transcribe per chunk<br/>shared across target languages]
+  D --> E[Shared transcript.en.json<br/>sentence-aware segments + IDs]
+  E --> F[Language worker<br/>bounded segment concurrency]
+  F --> G[Indic-Translate<br/>stage retry + cache]
+  G --> H[Indic-Speak<br/>stage retry + cache]
+  H --> I[Level-1 audio validation<br/>file / duration / silence / clipping]
+  I -- fail --> H
+  I -- pass --> J[Duration fit]
+  J -- "speech > 1.20x slot" --> K[English condense<br/>then translate + synthesize again]
+  K --> G
+  J -- "0.85x–1.20x / short" --> L{Selective ASR QA?}
+  L -- no --> P[Place on timeline]
+  L -- yes --> M[Indic-Transcribe back-transcription<br/>own stage retry]
+  M --> N[CER / similarity / repetition / length]
+  N -- fail --> O[QA_FAILED flag<br/>no TTS repeat by default]
+  N -- pass --> P
+  O --> P
+  P --> Q[Ordered assembly → mix → mux → SRT]
+  Q --> R{All languages done?}
+  R -- no --> F
+  R -- yes --> S[report.json + api_accounting + exit code]
 ```
 
-Retries use exponential backoff with jitter for `429`/`5xx` (and one retry for `401`), with a shared concurrency semaphore. Every segment records its attempts, fit decision and QA result in `segments.<lang>.json`.
+Transport retries use exponential backoff with jitter for `429`/`5xx` and honour `Retry-After`; stage retries are independent for translation, TTS and ASR QA. `full` QA back-transcribes every segment, `selective` (default) checks flagged segments plus a deterministic sample, and `off` skips paid ASR QA while retaining level-1 audio validation. Every segment records its stage, retries, fit decision, validation and QA result in `segments.<lang>.json`.
 
 ## Where the LLM is used, and why
 
@@ -113,7 +115,11 @@ There is no source-language field on `/translate` and no generation controls; th
 | Module | Responsibility |
 | --- | --- |
 | `src/bodhan_dub/config.py` | `Settings`, key lookup, language/voice libraries, cost constants and path coercion. |
-| `src/bodhan_dub/clients.py` | Bodhan API clients, retry/backoff, content-addressed cache and the optional LLM client. |
+| `src/bodhan_dub/clients.py` | Bodhan API clients, transport retry/backoff, versioned SHA-256 cache and the optional LLM client. |
+| `src/bodhan_dub/accounting.py` | Per-event API ledger: logical operations, provider requests, billable calls, cache hits, retries and cost. |
+| `src/bodhan_dub/retries.py` | Independent stage retry helper, retryable/non-retryable classification and rate-limit-aware backoff. |
+| `src/bodhan_dub/audio_validation.py` | Level-1 file/duration/silence/clipping/truncation checks for every generated clip. |
+| `src/bodhan_dub/state.py` | Persistent job/segment state machine for `--resume`. |
 | `src/bodhan_dub/vad.py` | Speech detection, pitch proxy and the speaker-separation guard. |
 | `src/bodhan_dub/segmentation.py` | ASR chunking, punctuation split, validated optional LLM split and timing allocation. |
 | `src/bodhan_dub/glossary.py` | Deterministic/LLM term extraction and stable English-side hints. |
@@ -122,8 +128,8 @@ There is no source-language field on `/translate` and no generation controls; th
 | `src/bodhan_dub/audio_mix.py` | Speech-bus normalization, original-speech ducking and final mix. |
 | `src/bodhan_dub/media.py` | ffmpeg/ffprobe helpers, WAV I/O, loudness normalization and muxing. |
 | `src/bodhan_dub/sync.py` | Speech-onset retiming and independent A/V alignment measurement. |
-| `src/bodhan_dub/qa.py` | Rule-based CER, repetition and length checks. |
-| `src/bodhan_dub/report.py` | Machine-readable `report.json` schema and cost accounting. |
+| `src/bodhan_dub/qa.py` | Selective QA policy plus rule-based CER, similarity, repetition and length checks. |
+| `src/bodhan_dub/report.py` | Machine-readable `report.json` schema, job summary and cost accounting. |
 | `src/bodhan_dub/remix.py` | Offline MP4 rebuild from cache and segment metadata. |
 | `src/bodhan_dub/__main__.py` | Stable CLI interface. |
 | `src/bodhan_dub/webui.py` | Thin FastAPI UI over the same pipeline core. |
@@ -162,7 +168,25 @@ python -m bodhan_dub \
   [--glossary glossary.yaml] [--voices voices.yaml] [--code-mixed] [--voice-gender female|male]
 ```
 
-Optional flags: `--style`, `--voice-gender`, `--max-workers`, `--no-llm`, `--cache-dir`, `--work-dir`, `--log-level`, `--keep-intermediate`, `--force`. `--voice-gender` selects the voice when only one presenter is detected; it defaults to `female` (Anitha for Tamil).
+Recommended production invocation (deterministic, selective QA, resumable):
+
+```bash
+python -m bodhan_dub \
+  --input path/to/video.mp4 --langs hi,ta,bn --out ./out_prod \
+  --no-llm --qa-mode selective --qa-sample-rate 0.25 \
+  --max-workers 4 --max-segment-workers 4 \
+  --keep-intermediate --job-id my-job-001
+```
+
+To resume that exact job after an interruption, add `--resume --job-id my-job-001`.
+
+Optional flags: `--style`, `--voice-gender`, `--max-workers`, `--max-segment-workers`, `--no-llm`, `--cache-dir`, `--work-dir`, `--log-level`, `--keep-intermediate`, `--force`, `--resume`, `--job-id`.
+
+QA controls: `--qa-mode {full,selective,off}` (default `selective`), `--qa-sample-rate` (default `0.25`), `--qa-sampling {stratified,random}`, `--qa-seed`, and `--retry-on-qa-failure` (off by default so QA failure never repeats TTS).
+
+Retry controls: `--max-transcribe-attempts`, `--max-translate-attempts`, `--max-synth-attempts`, `--retry-base-delay`, `--retry-max-delay`. Segmentation controls: `--min-segment-s`, `--max-segment-s`, `--max-text-chars`, `--silence-threshold-s`, `--boundary-padding-s`.
+
+`--voice-gender` selects the voice when only one presenter is detected; it defaults to `female` (Anitha for Tamil).
 
 LLM planning is optional. Set `LLM_MODEL` to a model available on your `LLM_BASE_URL` endpoint; the tested text model is `qwen/qwen3.8-27b`. An invalid model, timeout or malformed response is logged and the pipeline continues on deterministic fallbacks. Use `--no-llm` when you want no LLM calls at all; the final Tamil deliverable was produced this way.
 
@@ -210,7 +234,7 @@ out/
   ta/ ...
 ```
 
-`report.json` contains per-language status, `speaker_count`, `voice_policy`, `voice_gender_choice`, `voices_used`, per-segment timing/retries/QA, API usage, cost in INR and observed quality targets. The process exits non-zero if any language failed, but writes partial outputs and the report for every language attempted.
+`report.json` contains per-language status, `speaker_count`, `voice_policy`, `voice_gender_choice`, `voices_used`, per-segment stage/retries/audio-validation/QA, legacy API counters, a detailed `api_accounting` event ledger and a `job_summary` table (calls by stage, cache hit ratio, retry rate, failure rates, cost per minute/language and processing time). Intermediate state is written to `out/.state/<job-id>.json` and reused by `--resume`. The process exits non-zero if any language failed, but writes partial outputs and the report for every language attempted.
 
 ### Optional YAML files
 
@@ -246,7 +270,7 @@ If translated speech is more than 1.20× its slot, the English source is shorten
 | Segment start within ±300 ms | Segment starts are snapped to measured speech onsets; offset is measured from waveforms on the speech-only bus (10 ms frames) and cross-checked with ffprobe stream start times. |
 | Speed change 0.85×–1.20× | Stretch is clamped; violations counted in `report.json`. |
 | Coverage | Every segment is dubbed or skipped with a logged reason. |
-| Content fidelity | Each dubbed clip is back-transcribed with Indic-Transcribe; character error rate vs the translation is stored per segment. |
+| Content fidelity | Level-1 audio validation runs on every clip. Indic-Transcribe back-transcription is used by `full` QA, flagged segments and a deterministic sample in `selective` QA; CER, similarity, repetition and length are stored per checked segment. |
 | Total length ±100 ms | ffmpeg mux is bounded to the probed input duration. |
 | Loudness −16 LUFS ±1 | Speech bus is normalized before mixing. Original speech is ducked to ≈−33 dB across all VAD speech windows, including skipped segments. |
 | Runtime | 5 min × 3 languages targeted under 30 min on hosted APIs; measured per run. |
@@ -259,11 +283,11 @@ Missed targets are reported with the reason rather than hidden.
 pytest -q
 ```
 
-Unit tests cover chunking, sentence splitting, timing allocation, stretch bounds, CER/repetition checks, client caching, stable glossary ordering, speaker separation, voice policy, speech-onset sync measurement and A/V stream alignment. `test_smoke.py` generates a 3-second synthetic video and runs the whole pipeline offline with fake Bodhan clients. With real keys and a 30-second clip, set `RUN_LIVE_SMOKE=1 SMOKE_VIDEO=path/to/clip.mp4` to run the hosted end-to-end smoke test.
+Unit tests cover chunking, sentence-aware segmentation, timing allocation, stretch bounds, audio validation, selective QA sampling, CER/similarity/repetition checks, cache hits/misses and invalidation, stage retry isolation, rate-limit handling, job-state recovery, cost accounting, stable glossary ordering, speaker separation, voice policy, multi-language ASR reuse, segment ordering, speech-onset sync measurement and A/V stream alignment. `test_smoke.py` and `test_pipeline_prod.py` generate synthetic videos and run the whole pipeline offline with fake Bodhan clients. All automated tests are mocked and never spend API credit. With real keys and a 30-second clip, set `RUN_LIVE_SMOKE=1 SMOKE_VIDEO=path/to/clip.mp4` to run the hosted end-to-end smoke test.
 
 ## Cost and runtime
 
-Billed work is recorded in `report.json`: Indic-Transcribe at ₹0.10 per input audio minute (source chunks plus QA back-transcription), Indic-Translate at ₹0.20 per 10k output tokens, Indic-Speak at ₹6 per 10k input characters. A typical 5-minute lesson in one language is on the order of a few rupees; exact figures depend on segment count and retries. Languages run in parallel under a shared API concurrency limit, and content-hash caching makes reruns cheap.
+Billed work is recorded in `report.json`: Indic-Transcribe at ₹0.10 per input audio minute (source chunks plus QA back-transcription), Indic-Translate at ₹0.20 per 10k output tokens, Indic-Speak at ₹6 per 10k input characters. `api_accounting` records one event per operation with job/segment/language, model, attempt, cache hit/miss, provider-request flag, billable flag, latency, input/output size and estimated cost; `job_summary` rolls these up. Logical operations, actual provider requests and billable calls are counted separately, so cache hits and transport retries are not confused with successful unique work. Languages and segments run under bounded concurrency with a shared API semaphore, and versioned content-hash caching makes reruns cheap.
 
 ## Known limitations
 
@@ -271,6 +295,8 @@ Billed work is recorded in `report.json`: Indic-Transcribe at ₹0.10 per input 
 - Two-speaker clustering is a heuristic; more than two speakers may share a voice. Switching to a male voice or two voices needs cached audio for that voice; otherwise new Indic-Speak calls and budget are required.
 - Back-transcription CER is an approximate fidelity signal for Indic scripts; native-speaker review remains valuable.
 - Style control in Indic-Speak is preview-quality, so the neutral/lecture style is the default.
+- Resume depends on artifacts under `<out>/<lang>/.work`; use `--keep-intermediate` or `--resume` on the first run. If those artifacts were removed, a resumed run still avoids paid calls through the content cache but must regenerate WAVs offline.
+- Audio-level validation detects file/duration/silence/clipping problems, not semantic mismatches; `selective` and `off` QA therefore trade some semantic assurance for lower ASR cost. Use `full` for evaluation.
 - Indic-OCR on-screen text translation, demucs-style vocal separation and code-mixed mode are out of scope except for the simple `--code-mixed` translation flag.
 
 ## Engineering log

@@ -1,12 +1,22 @@
-"""Content-fidelity QA using Indic-Transcribe back-transcription."""
+"""Content-fidelity QA using Indic-Transcribe back-transcription.
+
+Level 1 audio validation lives in :mod:`audio_validation`. This module provides
+the optional semantic check plus the policy that decides which segments are
+worth a paid ASR call.
+"""
 
 from __future__ import annotations
 
+import math
+import random
 import re
 import unicodedata
 from dataclasses import dataclass
+from typing import Any, Iterable
 
 PUNCT = re.compile(r"[^\w\s]", flags=re.UNICODE)
+QA_MODES = {"full", "selective", "off"}
+SAMPLING_MODES = {"stratified", "random"}
 
 
 def normalize(text: str, *, caseless: bool = False) -> str:
@@ -56,11 +66,13 @@ class QAResult:
     length_ratio: float
     reason: str
     back_transcript: str
+    similarity: float = 1.0
 
     def to_dict(self) -> dict:
         return {
             "passed": self.passed,
             "cer": round(self.cer, 4),
+            "similarity": round(self.similarity, 4),
             "repetition": round(self.repetition, 4),
             "length_ratio": round(self.length_ratio, 4),
             "reason": self.reason,
@@ -82,4 +94,59 @@ def assess(reference: str, back_transcript: str, *, max_cer: float = 0.55) -> QA
         reasons.append(f"possible omission (length ratio {length_ratio:.2f})")
     if length_ratio > 1.8:
         reasons.append(f"possible repetition/insertion (length ratio {length_ratio:.2f})")
-    return QAResult(not reasons, cer, repetition, length_ratio, "; ".join(reasons) or "ok", back_transcript)
+    return QAResult(
+        not reasons, cer, repetition, length_ratio,
+        "; ".join(reasons) or "ok", back_transcript, 1.0 - cer,
+    )
+
+
+def qa_plan(
+    segment_ids: Iterable[str],
+    *,
+    mode: str = "selective",
+    sample_rate: float = 0.25,
+    sampling: str = "stratified",
+    seed: int = 0,
+    validation_results: dict[str, dict[str, Any]] | None = None,
+    synthesis_flags: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return ``segment_id -> reason`` for segments that need a paid ASR QA call.
+
+    ``full`` selects every segment, ``off`` selects none, and ``selective``
+    selects audio-validation failures, low-confidence synthesis metadata and a
+    deterministic random or stratified sample. Audio validation alone is never
+    treated as semantic verification.
+    """
+    mode = mode.lower()
+    if mode not in QA_MODES:
+        raise ValueError(f"Unsupported QA mode {mode!r}. Choose from: {', '.join(sorted(QA_MODES))}")
+    sampling = sampling.lower()
+    if sampling not in SAMPLING_MODES:
+        raise ValueError(f"Unsupported QA sampling {sampling!r}. Choose from: {', '.join(sorted(SAMPLING_MODES))}")
+    ids = list(segment_ids)
+    if mode == "off":
+        return {}
+    if mode == "full":
+        return {segment_id: "full_qa" for segment_id in ids}
+
+    plan: dict[str, str] = {}
+    validation_results = validation_results or {}
+    synthesis_flags = synthesis_flags or {}
+    for segment_id in ids:
+        validation = validation_results.get(segment_id, {})
+        if not validation.get("passed", True):
+            plan[segment_id] = "audio_validation_failed"
+        elif synthesis_flags.get(segment_id):
+            plan[segment_id] = f"synthesis_metadata:{synthesis_flags[segment_id]}"
+
+    rate = min(1.0, max(0.0, float(sample_rate)))
+    if rate and ids:
+        count = math.ceil(len(ids) * rate)
+        if sampling == "random":
+            sampled = random.Random(seed).sample(ids, min(count, len(ids)))
+        else:
+            step = max(1, int(round(1.0 / rate)))
+            sampled = ids[::step][:count]
+        for segment_id in sampled:
+            plan.setdefault(segment_id, "sampled_stratified" if sampling == "stratified" else "sampled_random")
+    return plan

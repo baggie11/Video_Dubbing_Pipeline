@@ -33,6 +33,9 @@
 | Onset-based re-timing changes segment/SRT timings. | Previously generated SRT files are refreshed on remix; downstream consumers should re-read them. | `remix` writes both `segments.<lang>.json` and `subtitles.<lang>.srt` when re-timing occurs. |
 | `remix` reconstructs clips from cached Speak WAVs. | If cache was cleared or `--force` was used, clips cannot be recovered offline. | Keep `out/.cache`; normal runs cache by default. |
 | The signed demo URL in README expires. | Link may stop working later. | Users can substitute any local video; sample run used `sample_data/English.mp4`. |
+| `selective` QA does not semantically verify every segment. | A translation/speech mismatch can escape ASR QA if the segment is not flagged or sampled. | Use `--qa-mode full` for evaluation; level-1 validation still runs for every clip. |
+| Resume needs persisted `.work` artifacts. | A default run that already cleaned `.work` must regenerate WAVs offline before resuming. | Use `--keep-intermediate` or `--resume` on the first run; cached API responses still prevent new paid calls. |
+| Stage retry budgets multiply transport retries. | A persistently failing provider can take longer than expected. | Tune transport and stage attempts separately; rate-limit responses honour `Retry-After`. |
 
 ## Current state of this workspace
 
