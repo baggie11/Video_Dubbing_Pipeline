@@ -1,10 +1,10 @@
-"""Build the final audio bed: dubbed speech on the timeline + ducked original audio.
+"""Build the final audio bed: dubbed speech on the timeline + original non-speech bed.
 
 The original bed is retained to satisfy the assignment's "keep non-speech audio
-(music, effects) where you can" requirement. However, every *source speech*
-window is suppressed deeply -- including segments that were skipped because of
-API rate limits or budget. Ducking is driven by VAD/transcript speech intervals,
-not by the list of successful dubs, so original speech can never leak through.
+(music, effects) where you can" requirement. Every *source speech* window is
+replaced with silence -- including segments that were skipped because of API
+rate limits or budget. Gating is driven by VAD/transcript speech intervals,
+not by the list of successful dubs, so original speech cannot leak through.
 """
 
 from __future__ import annotations
@@ -20,10 +20,12 @@ from .media import loudness_normalize, read_wav, write_wav
 from .vad import SpeechInterval
 
 SR = 48000
-# 0.035 * 0.7 (bed scale) ~= -33 dB: inaudible under the dubbed voice.
-DUCK_GAIN = 0.035
+# Source speech windows are silenced completely; only the non-speech bed remains.
+DUCK_GAIN = 0.0
 BED_GAIN = 0.7
-DUCK_PAD_S = 0.15
+DUCK_PAD_S = 0.25
+# Brief pauses between VAD intervals are bridged so speech fragments cannot leak.
+MERGE_GAP_S = 0.35
 
 
 @dataclass
@@ -89,16 +91,24 @@ def build_audio_track(
         original, _ = read_wav(original_audio, target_sr=SR)
         bed[: min(len(bed), len(original))] = original[: min(len(bed), len(original))]
         envelope = np.ones(total_samples, dtype=np.float32)
-        # Duck source speech, never just successful dubs: skipped segments must
-        # not leave the original English audible.
+        # Silence source speech, never just successful dubs: skipped segments
+        # must not leave the original English audible.
         windows = list(source_intervals or [(p.start, p.end) for p in placements])
+        ranges: list[tuple[float, float]] = []
         for window in windows:
             if isinstance(window, SpeechInterval):
-                start, end = window.start, window.end
+                start, end = float(window.start), float(window.end)
             else:
-                start, end = window[0], window[1]
-            a = max(0, int((float(start) - DUCK_PAD_S) * SR))
-            b = min(total_samples, int((float(end) + DUCK_PAD_S) * SR))
+                start, end = float(window[0]), float(window[1])
+            if end <= start:
+                continue
+            if ranges and start - ranges[-1][1] <= MERGE_GAP_S:
+                ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+            else:
+                ranges.append((start, end))
+        for start, end in ranges:
+            a = max(0, int((start - DUCK_PAD_S) * SR))
+            b = min(total_samples, int((end + DUCK_PAD_S) * SR))
             if a < b:
                 envelope[a:b] = DUCK_GAIN
                 duck_windows += 1

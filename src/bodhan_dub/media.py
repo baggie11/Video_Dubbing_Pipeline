@@ -85,6 +85,13 @@ def slice_wav(source: Path, out: Path, start: float, end: float) -> Path:
     return write_wav(out, audio[a:b], sr)
 
 
+def trim_silence(audio: np.ndarray, top_db: float = 25.0) -> tuple[np.ndarray, tuple[int, int]]:
+    """Trim leading/trailing silence without changing speech rate."""
+    import librosa
+
+    return librosa.effects.trim(audio, top_db=float(top_db))
+
+
 def time_stretch(audio: np.ndarray, sr: int, speed: float) -> np.ndarray:
     """Change playback rate without changing pitch. speed>1 speeds up."""
     if abs(speed - 1.0) < 1e-3 or len(audio) == 0:

@@ -1,5 +1,22 @@
 # Run notes — sample video
 
+## Current deliverable (nov 2026)
+
+- **Input:** `sample_data/English.mp4` (Class 9 mathematics lesson, 329.267 s).
+- **Command shape:** `python -m bodhan_dub --input ... --langs ta --out out_ta_new_004_synthmix --qa-mode off --fit-policy speedfit-no-overlap --max-speed 1.35 --translation-overrides <reviewed-file>`.
+- **Result:** 43/43 segments, 43 SRT cues, 0 overlaps, 0 s truncated, speed range 1.0–1.3353×, 0 over-cap, 0 `needs_attention` in `translations_review.json`.
+- **Recorded outputs:** `out_ta_new_004_synthmix/ta/video.ta.mp4`, `transcript.en.json`, `transcript.en.cleaned.json`, `speedfit_report.json` (git-ignored, not part of the submitted tree).
+- **Tests:** offline suite passes (93 passed, 1 skipped) with no API spend.
+
+### Short versatility clips
+
+| Clip | Observation |
+| --- | --- |
+| `sample_data/sample.mp4` (`out_sample`) | Silent 0–3.5 s lead-in correctly ignored by VAD; first transcript line is `Let me go to the market`. |
+| `sample_data/sample3.mp4` (`out_sample3`) | Leading 0–0.94 s transient accepted by VAD; Indic-Transcribe hallucinated `No`, which became the first segment. See `CAVEATS.md`. |
+
+The older hi/ta/bn run and its remediation history are retained below for traceability.
+
 ## Input
 
 - File: `sample_data/English.mp4` (user-provided; git-ignored)
@@ -59,7 +76,7 @@ recorded in `DECISION_LOG.md` D23–D29:
 
 1. The ducking envelope had been built from successful placements only, so skipped
    segments left original speech at full volume. Covered windows were only −21 dB down.
-2. `audio_mix.py` now ducks **all VAD source speech intervals** to `0.035 × 0.7 ≈ −33 dB`
+2. `audio_mix.py` then ducked **all VAD source speech intervals** to `0.035 × 0.7 ≈ −33 dB` (later superseded by D47, which silences them completely)
    and keeps the non-speech bed at 0.7, which satisfies assignment requirement 5.
 3. `python -m bodhan_dub.remix --out ./out` rebuilt the three MP4s entirely from cached
    Speak WAVs and recorded fit plans — no API calls, no new spend. `report.json` records

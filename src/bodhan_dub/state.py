@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -63,9 +64,28 @@ class JobState:
         with self._lock:
             self.data["job_id"] = self.job_id
             self.data["updated_at"] = datetime.now(timezone.utc).isoformat()
+            payload = json.dumps(self.data, ensure_ascii=False, indent=2)
             tmp = self.path.with_suffix(f".tmp-{os.getpid()}-{threading.get_ident()}")
-            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+            last_error: OSError | None = None
+            # On Windows an antivirus/indexer can briefly hold the destination
+            # file open, making os.replace() fail with WinError 5. Retry briefly
+            # before falling back to an in-place write so a transient lock never
+            # skips a segment.
+            for attempt in range(6):
+                try:
+                    tmp.write_text(payload, encoding="utf-8")
+                    os.replace(tmp, self.path)
+                    return
+                except OSError as exc:
+                    last_error = exc
+                    time.sleep(0.05 * (2 ** attempt))
+            try:
+                self.path.write_text(payload, encoding="utf-8")
+                tmp.unlink(missing_ok=True)
+                return
+            except OSError:
+                assert last_error is not None
+                raise last_error
 
     def get(self, lang: str, segment_id: str) -> dict[str, Any]:
         with self._lock:

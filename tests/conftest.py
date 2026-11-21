@@ -129,7 +129,11 @@ class RecordingClients:
         if self.translate_calls <= self.translate_failures:
             raise BodhanError(500, "simulated", "translation failure")
         self.stats.translated_tokens += 10
-        return {"translation": self.translation, "truncated": False, "usage": {"completion_tokens": 10}}
+        translation = (
+            "நமஸ்தே ஆசிரியர்" if target_language == "ta" and self.translation == "नमस्ते शिक्षक"
+            else self.translation
+        )
+        return {"translation": translation, "truncated": False, "usage": {"completion_tokens": 10}}
 
     def _speak(self, text, voice, language, style, *, segment_id=""):
         self.speak_calls += 1
