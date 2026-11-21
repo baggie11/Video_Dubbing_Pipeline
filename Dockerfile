@@ -8,11 +8,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY requirements.txt requirements-dev.txt ./
-RUN pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
-
 COPY . .
-ENV PYTHONPATH=/app/src
+RUN pip install --no-cache-dir -e . -r requirements-dev.txt
 
 EXPOSE 8000
 

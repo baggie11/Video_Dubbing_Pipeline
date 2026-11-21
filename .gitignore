@@ -1,6 +1,9 @@
+# Secrets and local environment
 .env
 .env.*
 !.env.example
+
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -9,23 +12,40 @@ dist/
 .venv/
 venv/
 .pytest_cache/
-out/
-out_ta_llm/
-out_ta_det_cached/
-out_ta_deterministic/
-out_ta_deterministic_final/
-out_ta_deterministic_v2/
-out_ta_refresh/
-out_ta_single_voice/
-web_outputs/
+.mypy_cache/
+
+# Generated outputs and caches (never commit media)
+out*/
 outputs/*
 !outputs/.gitkeep
 sample_data/*
 !sample_data/.gitkeep
+web_outputs/
+.cache/
+cache/
+.work/
+work/
 *.mp4
 *.mov
 *.mkv
 *.webm
 *.wav
 *.srt
-.work/
+*.vtt
+*.log
+
+# Local-only development artifacts: diagnostics, one-off scripts, saved runs
+local_artifacts/
+
+# Downloaded speaker-embedding model (subsumed by .cache/, kept explicit for clarity)
+.cache/speaker/
+
+# Test coverage and editor/OS scratch files
+.coverage
+.coverage.*
+htmlcov/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
