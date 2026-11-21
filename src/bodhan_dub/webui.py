@@ -8,17 +8,16 @@ from __future__ import annotations
 
 import argparse
 import logging
-import shutil
 import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .config import Settings
-from .logging_utils import JsonFormatter, LogBufferHandler
+from .logging_utils import LogBufferHandler
 from .pipeline import run_pipeline
 
 app = FastAPI(title="Bodhan Dub", version="0.1.0")
@@ -28,64 +27,49 @@ WEB_ROOT = Path("web_outputs")
 
 PAGE = """<!doctype html>
 <html><head><meta charset="utf-8"><title>Bodhan Dub</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#222}
-label{display:block;margin:.7rem 0 .2rem} input,select{padding:.45rem;width:100%;box-sizing:border-box}
-button{margin-top:1rem;padding:.6rem 1.2rem;cursor:pointer}
-pre{background:#111;color:#ddd;padding:1rem;overflow:auto;max-height:420px;border-radius:6px}
-.card{border:1px solid #ddd;border-radius:8px;padding:1rem;margin-top:1.5rem}
-a{color:#0a58ca}
+body{font-family:system-ui,sans-serif;background:#f6f7f9;color:#222;margin:0;padding:2rem 1rem}
+.card{max-width:520px;margin:0 auto;background:#fff;border:1px solid #e2e4e8;border-radius:12px;padding:2rem;box-shadow:0 2px 12px rgba(0,0,0,.05)}
+h1{margin-top:0;font-size:1.6rem}p{line-height:1.5;color:#555}
+input[type=file]{width:100%;padding:.6rem;box-sizing:border-box}
+button{margin-top:1rem;padding:.7rem 1.4rem;width:100%;font-size:1rem;cursor:pointer;border:0;border-radius:6px;background:#0a58ca;color:#fff}
+button:disabled{opacity:.6;cursor:default}
+#status{margin-top:1rem;font-weight:600}
+.download{display:inline-block;margin-top:1rem;padding:.7rem 1.2rem;background:#198754;color:#fff;text-decoration:none;border-radius:6px}
+small{display:block;margin-top:1.5rem;color:#777}
 </style></head><body>
-<h1>Bodhan Dub — English video to Indian languages</h1>
-<p>AI-dubbed output; voices come from a fixed Indic-Speak library, not the original speaker.</p>
+<main class="card">
+<h1>Bodhan Dub</h1>
+<p>Upload an English video, click the button, and download the Hindi-dubbed MP4.</p>
 <form id="job" enctype="multipart/form-data">
-<label>Video (MP4/MOV/MKV/WebM)</label><input type="file" name="video" accept="video/*" required>
-<label>Target languages (comma-separated, e.g. hi,ta,bn)</label><input name="langs" value="hi,ta,bn" required>
-<label>Glossary YAML (optional)</label><input type="file" name="glossary" accept=".yaml,.yml">
-<label>Voice overrides YAML (optional)</label><input type="file" name="voices" accept=".yaml,.yml">
-<label>Single-presenter voice</label><select name="voice_gender"><option value="female">Female (Anitha for Tamil)</option><option value="male">Male (Arun for Tamil)</option></select>
-<label><input type="checkbox" name="code_mixed" style="width:auto"> Code-mixed output</label>
-<label><input type="checkbox" name="no_llm" style="width:auto"> Deterministic mode (no LLM)</label>
-<label>ASR QA mode</label><select name="qa_mode"><option value="selective">Selective (default)</option><option value="full">Full</option><option value="off">Off</option></select>
-<label>Selective QA sample rate</label><input name="qa_sample_rate" type="number" min="0" max="1" step="0.05" value="0.25">
-<label>QA sampling</label><select name="qa_sampling"><option value="stratified">Stratified</option><option value="random">Random</option></select>
-<label>Max segment workers</label><input name="max_segment_workers" type="number" min="1" value="4">
-<label><input type="checkbox" name="resume" style="width:auto"> Resume interrupted job with this output directory</label>
-<button type="submit">Start dubbing</button>
+<input type="file" name="video" accept="video/*" required>
+<button type="submit" id="submit">Dub video</button>
 </form>
-<div class="card" id="status" hidden><h2>Job <span id="jobid"></span> — <span id="state"></span></h2>
-<pre id="logs"></pre><div id="downloads"></div></div>
+<p id="status" hidden></p>
+<a id="download" class="download" hidden download>Download dubbed video</a>
+<small>AI-dubbed with fixed Indic-Speak voices. Original speakers are not cloned.</small>
+</main>
 <script>
-let timer=null;
+const statusEl=document.getElementById('status');
+const button=document.getElementById('submit');
+const download=document.getElementById('download');
 document.getElementById('job').addEventListener('submit', async e=>{
   e.preventDefault();
-  const form=new FormData(e.target);
-  const res=await fetch('/api/jobs',{method:'POST',body:form});
-  if(!res.ok){alert(await res.text());return;}
-  const job=await res.json();
-  document.getElementById('status').hidden=false;
-  document.getElementById('jobid').textContent=job.id;
-  clearInterval(timer);
-  timer=setInterval(()=>refresh(job.id),1500);
-  refresh(job.id);
+  button.disabled=true;button.textContent='Dubbing…';
+  download.hidden=true;statusEl.hidden=false;statusEl.textContent='Uploading and dubbing…';
+  const res=await fetch('/api/jobs',{method:'POST',body:new FormData(e.target)});
+  if(!res.ok){statusEl.textContent='Upload failed: '+await res.text();button.disabled=false;button.textContent='Dub video';return;}
+  poll((await res.json()).id);
 });
-async function refresh(id){
+async function poll(id){
   const job=await (await fetch('/api/jobs/'+id)).json();
-  document.getElementById('state').textContent=job.status;
-  document.getElementById('logs').textContent=(job.logs||[]).map(l=>JSON.stringify(l)).join('\\n');
-  const box=document.getElementById('downloads');box.innerHTML='';
-  if(job.status==='done'&&job.result){
-    for(const [lang,info] of Object.entries(job.result.languages||{})){
-      if(!info.video) continue;
-      for(const key of ['video','subtitles','segments_file']){
-        const a=document.createElement('a');
-        a.href='/api/jobs/'+id+'/files/'+info[key];a.textContent=lang+' '+key;a.target='_blank';
-        box.appendChild(a);box.appendChild(document.createElement('br'));
-      }
-    }
-    const a=document.createElement('a');a.href='/api/jobs/'+id+'/files/report.json';a.textContent='report.json';box.appendChild(a);
-    clearInterval(timer);
-  }
+  if(job.status==='running'){setTimeout(()=>poll(id),1500);return;}
+  button.disabled=false;button.textContent='Dub video';
+  if(job.status!=='done'){statusEl.textContent='Dubbing failed: '+(job.error||'unknown error');return;}
+  const video=(Object.values(job.result?.languages||{}).find(x=>x.video)||{}).video;
+  if(!video){statusEl.textContent='Done, but no dubbed video was produced.';return;}
+  statusEl.textContent='Ready.';download.href='/api/jobs/'+id+'/files/'+video;download.hidden=false;
 }
 </script></body></html>"""
 
@@ -96,47 +80,20 @@ def index() -> str:
 
 
 @app.post("/api/jobs")
-async def create_job(
-    video: UploadFile = File(...),
-    langs: str = Form("hi,ta,bn"),
-    glossary: UploadFile | None = File(None),
-    voices: UploadFile | None = File(None),
-    code_mixed: bool = Form(False),
-    no_llm: bool = Form(False),
-    voice_gender: str = Form("female"),
-    qa_mode: str = Form("selective"),
-    qa_sample_rate: float = Form(0.25),
-    qa_sampling: str = Form("stratified"),
-    max_segment_workers: int = Form(4),
-    resume: bool = Form(False),
-) -> JSONResponse:
+async def create_job(video: UploadFile = File(...)) -> JSONResponse:
+    """Accept one video and start a simple Hindi dubbing job."""
     job_id = uuid.uuid4().hex[:12]
     job_dir = WEB_ROOT / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
-    video_path = job_dir / (video.filename or "input.mp4")
+    filename = Path(video.filename or "input.mp4").name or "input.mp4"
+    video_path = job_dir / filename
     video_path.write_bytes(await video.read())
-    glossary_path = job_dir / "glossary.yaml"
-    voices_path = job_dir / "voices.yaml"
-    if glossary:
-        glossary_path.write_bytes(await glossary.read())
-    if voices:
-        voices_path.write_bytes(await voices.read())
 
     settings = Settings(
         input=video_path,
-        langs=langs.split(","),
+        langs=["hi"],
         out=job_dir / "out",
-        glossary=glossary_path if glossary else None,
-        voices=voices_path if voices else None,
-        code_mixed=code_mixed,
-        voice_gender=voice_gender,
-        qa_mode=qa_mode,
-        qa_sample_rate=qa_sample_rate,
-        qa_sampling=qa_sampling,
-        max_segment_workers=max_segment_workers,
-        resume=resume,
         job_id=job_id,
-        use_llm=not no_llm,
     )
     logger = logging.getLogger(f"bodhan_dub.job.{job_id}")
     logger.setLevel(logging.INFO)

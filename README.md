@@ -269,11 +269,13 @@ Resume with `--resume --job-id demo-ta`. Rebuild MP4s without API calls from cac
 python -m bodhan_dub.remix --out ./out_ta
 ```
 
-Web UI (same pipeline core):
+Web UI (same pipeline core). Open the page, upload a video, click **Dub video**, then download the Hindi-dubbed MP4 when it is ready:
 
 ```bash
 python -m bodhan_dub.webui --host 127.0.0.1 --port 8000
 ```
+
+The web flow intentionally exposes only the video upload. Use the CLI for other target languages and advanced options.
 
 ## Outputs
 
