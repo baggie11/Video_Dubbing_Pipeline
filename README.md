@@ -48,19 +48,25 @@ docker run --rm --env-file .env -v "%cd%:/work" bodhan-dub \
 ```text
 video_dubbing_pipeline/
 ├── README.md
-├── pyproject.toml
+├── pyproject.toml                        # src layout + optional [speaker] extra
 ├── .env.example
+├── .gitignore                            # outputs, caches, coverage, local artifacts
 ├── Dockerfile
 ├── requirements.txt / requirements-dev.txt
 ├── glossary.example.yaml
 ├── voices.example.yaml
-├── translation_overrides.example.yaml   # optional reviewed target text
-├── docs/                                # design notes, caveats, run log
-├── src/bodhan_dub/                      # runtime package
-└── tests/                               # offline, mocked tests
+├── translation_overrides.example.yaml    # optional reviewed target text
+├── docs/                                 # design notes, caveats, run log
+├── src/bodhan_dub/
+│   ├── pipeline.py                       # orchestration and stage integration
+│   ├── speaker.py                        # optional ECAPA speaker grouping
+│   ├── translation_guard.py              # normalization, overrides, validation
+│   ├── cleanup.py / rewrite.py           # batched English-only rewrite
+│   └── ...                               # VAD, API clients, timing, QA, mix
+└── tests/                                # offline, mocked tests
 ```
 
-Generated media, caches, logs and local diagnostics are git-ignored. No video, WAV or `.env` file is committed.
+Generated media, caches, logs, coverage files, editor/OS scratch files and local diagnostics are git-ignored via `.gitignore`. No video, WAV or `.env` file is committed.
 
 ## Architecture
 
