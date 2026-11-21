@@ -17,6 +17,18 @@ from .vad import SpeechInterval
 
 SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?।])\s+|\s*[;]\s+|\n+")
 CLAUSE_BOUNDARY = re.compile(r"(?<=[,])\s+|\s+\b(?:and|but|while|although|because|so)\b\s+", flags=re.I)
+COMMA_BOUNDARY = re.compile(r"(?<=,)\s+")
+# A capital followed by a lowercase letter is a plausible sentence start in
+# unpunctuated ASR text. All-caps acronyms and single letters are deliberately
+# excluded.
+CAPITALISED_WORD_RE = re.compile(r"^[A-Z][a-z]")
+NUMBER_TOKENS = {
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+    "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+    "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty",
+    "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
+    "thousand", "lakh", "crore",
+}
 
 
 @dataclass(frozen=True)
@@ -25,6 +37,7 @@ class SegmentationConfig:
     max_duration_s: float = 12.0
     max_chars: int = 180
     min_chars: int = 12
+    comma_split_chars: int = 120
     silence_threshold_s: float = 0.25
     boundary_padding_s: float = 0.08
 
@@ -34,6 +47,7 @@ class SegmentationConfig:
             min_duration_s=getattr(settings, "min_segment_s", 1.0),
             max_duration_s=getattr(settings, "max_segment_s", 12.0),
             max_chars=getattr(settings, "max_text_chars", 180),
+            comma_split_chars=getattr(settings, "comma_split_chars", 120),
             silence_threshold_s=getattr(settings, "segment_silence_threshold_s", 0.25),
             boundary_padding_s=getattr(settings, "boundary_padding_s", 0.08),
         )
@@ -141,11 +155,48 @@ def build_chunks(
     return chunks
 
 
+def _is_number_token(word: str) -> bool:
+    token = word.strip(".,;:!?()[]\"'").lower()
+    return token.isdigit() or token in NUMBER_TOKENS
+
+
+def split_on_capitals(text: str, *, min_chars: int = 12) -> list[str]:
+    """Split an unpunctuated ASR run before likely new sentences.
+
+    This is only a fallback for text with no sentence-ending punctuation. A
+    capital followed by a lowercase letter starts a new piece; number phrases
+    such as "ninety one eighty degrees" are never broken apart.
+    """
+    words = text.split()
+    if len(words) < 2:
+        return [text] if text else []
+    pieces: list[str] = []
+    start = 0
+    for index in range(1, len(words)):
+        word = words[index]
+        if not CAPITALISED_WORD_RE.match(word):
+            continue
+        candidate = " ".join(words[start:index])
+        if len(candidate) < min_chars:
+            continue
+        if _is_number_token(words[index - 1]) and _is_number_token(word):
+            continue
+        pieces.append(candidate)
+        start = index
+    tail = " ".join(words[start:])
+    if tail:
+        pieces.append(tail)
+    return pieces or [text]
+
+
 def split_sentences(text: str, *, min_chars: int = 12) -> list[str]:
     text = text.strip()
     if not text:
         return []
-    pieces = [piece.strip() for piece in SENTENCE_BOUNDARY.split(text) if piece.strip()]
+    if SENTENCE_BOUNDARY.search(text):
+        pieces = [piece.strip() for piece in SENTENCE_BOUNDARY.split(text) if piece.strip()]
+    else:
+        pieces = split_on_capitals(text, min_chars=min_chars)
     merged: list[str] = []
     for piece in pieces:
         if merged and len(piece) < min_chars:
@@ -168,8 +219,20 @@ def merge_short_pieces(pieces: list[str], *, min_chars: int, max_chars: int) -> 
     return merged
 
 
-def split_long_pieces(pieces: list[str], *, max_chars: int) -> list[str]:
-    """Split overlong sentences at clause boundaries, then on word groups."""
+def _capital_cut(words: list[str], limit: int, *, min_chars: int) -> int | None:
+    """Latest capital-led word index that can end a piece without splitting a number."""
+    for index in range(min(limit, len(words) - 1), 0, -1):
+        if not CAPITALISED_WORD_RE.match(words[index]):
+            continue
+        if _is_number_token(words[index - 1]) and _is_number_token(words[index]):
+            continue
+        if len(" ".join(words[:index])) >= min_chars:
+            return index
+    return None
+
+
+def split_long_pieces(pieces: list[str], *, max_chars: int, min_chars: int = 12) -> list[str]:
+    """Split overlong sentences at clause boundaries, capitals, then word groups."""
     output: list[str] = []
     for piece in pieces:
         if len(piece) <= max_chars:
@@ -196,10 +259,42 @@ def split_long_pieces(pieces: list[str], *, max_chars: int) -> list[str]:
                     length = next_length
                     cut = index
                 cut = max(1, cut)
+                # Prefer a real sentence start over an arbitrary character cut;
+                # this keeps phrases like "ninety one eighty degrees" intact.
+                capital_cut = _capital_cut(words, cut, min_chars=min_chars)
+                if capital_cut is not None:
+                    cut = capital_cut
                 output.append(" ".join(words[:cut]))
                 buffer = " ".join(words[cut:])
         if buffer:
             output.append(buffer)
+    return output
+
+
+def split_on_commas(pieces: list[str], *, threshold: int, max_chars: int) -> list[str]:
+    """Split long sentences at commas, keeping short clauses with their neighbour."""
+    output: list[str] = []
+    for piece in pieces:
+        if len(piece) <= threshold:
+            output.append(piece)
+            continue
+        buffer = ""
+        for clause in COMMA_BOUNDARY.split(piece):
+            clause = clause.strip()
+            if not clause:
+                continue
+            candidate = f"{buffer} {clause}".strip() if buffer else clause
+            if buffer and (len(buffer) >= threshold or len(candidate) > max_chars):
+                output.append(buffer)
+                buffer = clause
+            else:
+                buffer = candidate
+        if buffer:
+            min_tail = max(12, threshold // 4)
+            if output and len(buffer) < min_tail:
+                output[-1] = f"{output[-1]} {buffer}"
+            else:
+                output.append(buffer)
     return output
 
 
@@ -307,11 +402,13 @@ def allocate_timings(
 def build_segments(
     transcript_chunks: list[Chunk],
     texts: dict[str, str],
-    speaker_labels: dict[str, int],
+    speaker_labels: dict[str, int] | None,
     llm: LLMClient,
     logger: logging.Logger,
     *,
     config: SegmentationConfig | None = None,
+    split_with_llm: bool = True,
+    speaker_map: Any | None = None,
 ) -> Transcript:
     config = config or SegmentationConfig()
     segments: list[Segment] = []
@@ -320,17 +417,25 @@ def build_segments(
         if not text:
             logger.warning("empty transcript for chunk; skipping", extra={"stage": "segment", "chunk_id": chunk.id})
             continue
-        pieces = llm_split(text, llm, logger, segment_id=chunk.id, config=config)
+        pieces = (
+            llm_split(text, llm, logger, segment_id=chunk.id, config=config)
+            if split_with_llm else split_sentences(text, min_chars=config.min_chars)
+        )
         pieces = merge_short_pieces(pieces, min_chars=config.min_chars, max_chars=config.max_chars)
-        pieces = split_long_pieces(pieces, max_chars=config.max_chars)
+        pieces = split_on_commas(pieces, threshold=config.comma_split_chars, max_chars=config.max_chars)
+        pieces = split_long_pieces(pieces, max_chars=config.max_chars, min_chars=config.min_chars)
         timings = allocate_timings(
             chunk.start, chunk.end, pieces,
             intervals=chunk.intervals,
             silence_threshold_s=config.silence_threshold_s,
             boundary_padding_s=config.boundary_padding_s,
         )
-        speaker = speaker_labels.get(chunk.id, 0)
         for index, (piece, (start, end)) in enumerate(zip(pieces, timings), start=1):
+            speaker = (
+                int(speaker_map.assign(start, end))
+                if speaker_map is not None
+                else (speaker_labels or {}).get(chunk.id, 0)
+            )
             segments.append(Segment(
                 id=f"{chunk.id}_s{index:02d}", chunk_id=chunk.id,
                 start=start, end=end, text=piece, speaker=speaker,
@@ -338,7 +443,7 @@ def build_segments(
     return Transcript(
         segments=segments, chunks=transcript_chunks,
         config={
-            "strategy": "sentence_aware_deterministic" if not llm.enabled else "llm_optional",
+            "strategy": "sentence_aware_deterministic" if not (llm.enabled and split_with_llm) else "llm_optional",
             **config.__dict__,
         },
     )

@@ -58,3 +58,31 @@ def test_single_speaker_can_be_male_by_choice():
 
     assert plan.voice == "Arun"
     assert plan.gender == "male"
+
+
+def test_per_speaker_override_beats_language_slot_override():
+    plan = chooser(
+        speaker=1,
+        speaker_count=2,
+        overrides={
+            "ta": {"female": "Anitha"},
+            "speaker_1": {"ta": {"voice": "Arun"}},
+        },
+    )
+
+    assert plan.voice == "Arun"
+    assert plan.gender == "male"
+
+
+def test_voice_mapping_is_deterministic_and_uses_only_library_voices():
+    first = [chooser(speaker=i, speaker_count=2).voice for i in range(2)]
+    second = [chooser(speaker=i, speaker_count=2).voice for i in range(2)]
+
+    assert first == second
+    assert first[0] != first[1]
+    assert set(first) <= {"Arun", "Anitha"}
+
+
+def test_unknown_override_falls_back_to_library():
+    plan = chooser(speaker=0, speaker_count=1, overrides={"ta": {"voice": "NotARealVoice"}})
+    assert plan.voice == "Anitha"

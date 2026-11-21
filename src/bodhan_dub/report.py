@@ -44,6 +44,20 @@ class Report:
                     "script": settings.script,
                     "style": settings.style,
                     "voice_gender": settings.voice_gender,
+                    "speaker_detection": {
+                        "backend": getattr(settings, "speaker_backend", "ecapa"),
+                        "model": getattr(settings, "speaker_model", ""),
+                        "max_speakers": getattr(settings, "speaker_max_speakers", 2),
+                        "window_s": getattr(settings, "speaker_window_s", 2.5),
+                        "window_overlap_s": getattr(settings, "speaker_window_overlap_s", 0.5),
+                        "min_window_s": getattr(settings, "speaker_min_window_s", 0.8),
+                        "min_windows": getattr(settings, "speaker_min_windows", 4),
+                        "min_windows_per_cluster": getattr(settings, "speaker_min_windows_per_cluster", 2),
+                        "min_speech_s_per_cluster": getattr(settings, "speaker_min_speech_s_per_cluster", 2.0),
+                        "split_margin": getattr(settings, "speaker_split_margin", 0.12),
+                        "split_threshold": getattr(settings, "speaker_split_threshold", 0.82),
+                        "min_confidence": getattr(settings, "speaker_min_confidence", 0.60),
+                    },
                     "max_workers": settings.max_workers,
                     "max_segment_workers": getattr(settings, "max_segment_workers", settings.max_workers),
                     "use_llm": settings.use_llm,
@@ -52,10 +66,13 @@ class Report:
                     "qa_sampling": getattr(settings, "qa_sampling", "stratified"),
                     "resume": getattr(settings, "resume", False),
                     "retry_on_qa_failure": getattr(settings, "retry_on_qa_failure", False),
+                    "transcript_cleanup": getattr(settings, "use_llm", True),
+                    "cleanup_max_tokens": getattr(settings, "cleanup_max_tokens", 3000),
                     "segmentation": {
                         "min_segment_s": getattr(settings, "min_segment_s", 1.0),
                         "max_segment_s": getattr(settings, "max_segment_s", 12.0),
                         "max_text_chars": getattr(settings, "max_text_chars", 180),
+                        "comma_split_chars": getattr(settings, "comma_split_chars", 120),
                         "silence_threshold_s": getattr(settings, "segment_silence_threshold_s", 0.25),
                         "boundary_padding_s": getattr(settings, "boundary_padding_s", 0.08),
                     },
@@ -63,7 +80,10 @@ class Report:
                 "status": "running",
             },
             "input_video": {},
+            "speaker_detection": {},
             "transcript": {},
+            "cleaned_transcript": {},
+            "transcript_cleanup": {},
             "languages": {},
             "api_usage": {},
             "cost": {},
@@ -74,11 +94,29 @@ class Report:
     def set_input(self, meta: dict[str, Any]) -> None:
         self.data["input_video"] = meta
 
-    def set_transcript(self, transcript: dict[str, Any]) -> None:
+    def set_speakers(self, detection: dict[str, Any]) -> None:
+        self.data["speaker_detection"] = detection
+
+    def set_transcript(
+        self,
+        transcript: dict[str, Any],
+        *,
+        cleaned: dict[str, Any] | None = None,
+        cleanup: dict[str, Any] | None = None,
+    ) -> None:
         self.data["transcript"] = {
+            "path": "transcript.en.json",
             "segment_count": len(transcript.get("segments", [])),
             "chunk_count": len(transcript.get("chunks", [])),
         }
+        if cleaned is not None:
+            self.data["cleaned_transcript"] = {
+                "path": "transcript.en.cleaned.json",
+                "segment_count": len(cleaned.get("segments", [])),
+                "chunk_count": len(cleaned.get("chunks", [])),
+            }
+        if cleanup is not None:
+            self.data["transcript_cleanup"] = cleanup
 
     def add_language(self, lang: str, payload: dict[str, Any]) -> None:
         self.data["languages"][lang] = payload

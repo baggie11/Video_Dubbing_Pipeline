@@ -30,6 +30,19 @@ def load_voice_overrides(path: Path | None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _voice_slots(lang: str) -> list[str]:
+    """Deterministic voice order for one language, independent of speaker traits."""
+    library = VOICE_LIBRARY.get(lang) or {}
+    ordered: list[str] = []
+    for group in ("male", "female"):
+        for name in library.get(group, []):
+            if name not in ordered:
+                ordered.append(name)
+    if not ordered:
+        ordered = [name for group in library.values() for name in group]
+    return ordered
+
+
 def choose_voice(
     lang: str,
     speaker: int,
@@ -42,37 +55,53 @@ def choose_voice(
     single_voice_gender: str = "female",
     segment_id: str = "",
 ) -> VoicePlan:
-    """Choose a voice from the detected speaker count and user preference.
+    """Map a speaker ID to one fixed Indic-Speak library voice.
 
-    Two detected speakers switch automatically: lower-pitch label 0 uses the male
-    voice, higher-pitch label 1 the female voice. A single detected presenter uses
-    the preferred gender voice instead of the pitch-derived label.
+    Speaker IDs carry no gender information. The two-voice case uses a stable
+    library order (male slot first, then female slot) purely as a deterministic
+    convention; the one-voice case follows --voice-gender. Explicit
+    ``voices.yaml`` entries always win.
     """
+    slots = _voice_slots(lang)
+    if not slots:
+        raise ValueError(f"No Indic-Speak voices configured for language {lang!r}")
+    index = max(0, int(speaker)) % len(slots)
     if speaker_count == 1:
-        gender = "female" if single_voice_gender == "female" else "male"
+        preferred = VOICE_LIBRARY.get(lang, {}).get(single_voice_gender, [])
+        voice = preferred[0] if preferred else slots[0]
     else:
-        gender = "female" if speaker == 1 else "male"
-    candidates = VOICE_LIBRARY.get(lang, {}).get(gender, [])
-    if not candidates:
-        candidates = VOICE_LIBRARY[lang]["male"] + VOICE_LIBRARY[lang]["female"]
-    voice = candidates[0]
+        voice = slots[index]
+    library_default = voice
 
+    # Language-level "male"/"female" keys are voice-slot labels, not an assertion
+    # about the detected speaker, and are kept for backwards compatibility.
+    lang_defaults = overrides.get(lang, {})
+    if isinstance(lang_defaults, dict):
+        if index == 0 and lang_defaults.get("male"):
+            voice = str(lang_defaults["male"])
+        elif index == 1 and lang_defaults.get("female"):
+            voice = str(lang_defaults["female"])
+        elif lang_defaults.get("voice"):
+            voice = str(lang_defaults["voice"])
+
+    # Per-speaker overrides are the most specific and therefore take priority.
     per_speaker = overrides.get(f"speaker_{speaker}") or overrides.get(str(speaker)) or {}
     if isinstance(per_speaker, dict):
         chosen = per_speaker.get(lang)
         if isinstance(chosen, dict):
-            voice = str(chosen.get(gender) or chosen.get("voice") or voice)
+            voice = str(
+                chosen.get("voice") or chosen.get("male") or chosen.get("female") or voice
+            )
         elif isinstance(chosen, str):
             voice = chosen
-    lang_defaults = overrides.get(lang, {})
-    if speaker == 0 and isinstance(lang_defaults, dict) and lang_defaults.get("male"):
-        voice = str(lang_defaults["male"])
-    elif speaker == 1 and isinstance(lang_defaults, dict) and lang_defaults.get("female"):
-        voice = str(lang_defaults["female"])
 
-    if voice not in {v for group in VOICE_LIBRARY.values() for voices in group.values() for v in voices}:
+    known = {
+        name for group in VOICE_LIBRARY.values()
+        for names in group.values() for name in names
+    }
+    if voice not in known:
         logger.warning("unknown voice override; falling back to library", extra={"voice": voice, "lang": lang})
-        voice = candidates[0]
+        voice = library_default
 
     chosen_style = style
     if llm.enabled:
@@ -85,8 +114,8 @@ def choose_voice(
         proposed = str(result.get("style", "")) if isinstance(result, dict) else ""
         if proposed in allowed:
             chosen_style = proposed
-    # Report the gender of the voice actually chosen, not of the cluster label:
-    # an override may deliberately map a male-labelled cluster to a female voice.
+    # Report the gender label of the library voice actually chosen. This is a
+    # property of the fixed voice library, never a guess about the speaker.
     actual_gender = next(
         (
             candidate_gender
@@ -94,6 +123,6 @@ def choose_voice(
             for candidate_gender, names in group.items()
             if voice in names
         ),
-        gender,
+        "unknown",
     )
     return VoicePlan(voice=voice, style=chosen_style, gender=actual_gender)

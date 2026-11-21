@@ -281,10 +281,82 @@ unless noted. "Status" is `active` unless superseded.
 - **Implementation:** `accounting.CostLedger` and `report.Report.job_summary` provide per-operation totals, cache hit ratio, retry rate, segment/QA failure rates, cost per video minute and cost per target language.
 - **Consequence:** Existing `api_usage` counters remain for backward compatibility; `api_accounting` is the detailed source of truth.
 
+## D46 — Guarded English cleanup and comma-aware dubbing units
+
+- **Decision:** After Indic-Transcribe, an optional LLM adds punctuation and removes **only** fillers and immediate stutters from the whole transcript in one call. Raw ASR stays in `transcript.en.json`; the accepted rewrite goes to `transcript.en.cleaned.json` and drives segmentation, translation and TTS. Sentences longer than `--comma-split-chars` (default 120) also split at commas.
+- **Why:** ASR text often lacks punctuation, making sentence boundaries unreliable, and long single sentences still produced dubbing units that overran their slots. One rewrite over the whole transcript gives the LLM cross-chunk context; batching is used only when the input exceeds the token budget. The assignment allows the LLM to edit English but forbids writing target-language text.
+- **Implementation:** `cleanup.cleanup_transcript()` sends marked chunks (`[c001] ... [/c001]`) in ordered batches sized by `--cleanup-max-tokens` (~4 chars/token), then maps the rewrite back per chunk. Each chunk is accepted only when canonical tokens (number words normalised to digits) match the deterministic expectation from deleting allowed fillers/stutters. `segmentation.split_on_commas()` keeps short clauses attached to their neighbour.
+- **Consequence:** One extra LLM call for most videos, more only when the transcript exceeds the budget; `--no-llm` skips it. `report.json` records batch count and per-chunk accept/fallback reasons and character counts; `segments.<lang>.json` carries both cleaned and raw source text so every dubbed line traces back to ASR output.
+
+## D47 — Replace source speech with silence instead of deep ducking
+
+- **Decision:** Source speech windows in the original bed are now silenced completely (`DUCK_GAIN = 0`) instead of attenuated to ≈−33 dB. Non-speech stretches keep the 0.7 bed gain. VAD windows separated by ≤0.35 s are merged, and padding is widened to 250 ms.
+- **Why:** Reviewers could still hear the original English underneath the dub at −33 dB, especially with quiet dubbed speech or headphones. The assignment only asks to preserve non-speech audio, not the original voice.
+- **Implementation:** `audio_mix.build_audio_track()` merges adjacent VAD ranges before applying the envelope, so short pauses cannot expose speech fragments. The speech-only bus used for sync measurement is unchanged.
+- **Consequence:** The dub is clean wherever VAD detected speech. As before, VAD is energy-based, so a very quiet utterance missed by VAD remains in the bed; this is the main residual-risk case. Supersedes the −33 dB choice in D39.
+
+## D48 — Capital-start fallback for unpunctuated ASR
+
+- **Decision:** When a transcript chunk contains **no** sentence-ending punctuation, deterministic segmentation splits before a word starting with a capital followed by a lowercase letter. All-caps acronyms, one-letter words and number phrases (`ninety one eighty degrees`) are never split. `split_long_pieces()` also prefers such a boundary before its last-resort character cut.
+- **Why:** `out_ta_new_001` was run with `--no-llm`, so no cleanup punctuation existed. The 331-character chunk was cut at the 180-character limit between `ninety` and `one eighty degrees`; Indic-Translate received two fragments, lost continuity and repeated elements in Tamil. Punctuation is still the primary boundary when available.
+- **Implementation:** `segmentation.split_on_capitals()` is used by `split_sentences()` only when `SENTENCE_BOUNDARY` finds nothing; `_capital_cut()` guides forced long-piece splits. `build_segments()` passes `min_chars` so tiny fragments are not created.
+- **Consequence:** Offline/no-LLM runs now produce sentence-like dubbing units and keep numeric expressions together. Proper nouns can still look like sentence starts when there is no punctuation at all; the guarded LLM cleanup remains the preferred path.
+
+## D49 — Batched segment-level LLM rewrite with timing preserved
+
+- **Decision:** Sentence formatting now happens **after** segmentation. Each timed segment is wrapped in `[c001_s01] ... [/c001_s01]` markers, and many segments are sent in one LLM call; the returned text is applied back to the same segment id and start/end. `--cleanup-max-tokens` still controls the batch size. A segment rewrite is accepted only if its canonical token sequence matches a deterministic expectation; otherwise that segment alone falls back to its source text.
+- **Why:** The user wanted properly formatted English sentences and fewer LLM calls than one per segment, without disturbing the already-correct VAD timings. Rewriting whole chunks before segmentation could still cut a rewritten sentence at a chunk boundary, so timing was kept as the fixed backbone and only the text was rewritten.
+- **Implementation:** `rewrite.rewrite_segments()` batches segments, parses ordered markers, validates non-English output, length ratio and token coverage, and records per-segment outcomes. `pipeline.build_context()` deep-copies the raw transcript, rewrites only `Segment.text`, and writes it to `transcript.en.cleaned.json`; raw `transcript.en.json` stays unchanged. `report.json` records batch count, per-segment accept/fallback reasons and character counts under `transcript_cleanup.strategy = batched_segment_rewrite`.
+- **Consequence:** Roughly one LLM call per token-budget batch instead of one per segment. Segment ids, speakers and timestamps are identical in both transcripts, so sync and caching remain stable. The LLM may split a segment into two or three sentences inside its marker, but cannot move words between segments; a sentence genuinely spanning two VAD chunks is still split at that chunk boundary.
+
+## D50 — Reliable batch sizes and atomic state writes
+
+- **Decision:** Cap rewrite batches at 10 segments / 900 characters regardless of `--cleanup-max-tokens`, recursively split a batch that returns empty, and retry Windows `os.replace()` failures in `JobState.save()` before falling back to an in-place write.
+- **Why:** A live run passed all 43 segments in one batch; the local `openai/gpt-oss-20b` model returned an empty response, which the JSON parser silently treated as a fallback, so no sentence was rewritten. A later run hit a transient WinError 5 on the state file and skipped one segment even though the overall job reported `ok`.
+- **Implementation:** `rewrite.py` defines `MAX_SEGMENTS_PER_BATCH` / `MAX_CHARS_PER_BATCH`, recurses on empty output, and reports actual `llm_calls` separately from planned batches. `state.py` retries the atomic rename with exponential backoff. New tests cover batching caps, empty-batch retry and the transient replace lock.
+- **Consequence:** The 43-segment sample now rewrites in 5 LLM calls with all 43 segments accepted and zero fallbacks; the resumed run finishes with 43/43 `ok` segments, 43 SRT cues and all 43 clips in the final mix. The state fix prevents transient file locks from silently dropping segments.
+
+---
+
+## D51 — Translation guards, reviewed overrides and speed-fit rebuild
+
+- **Decision:** Normalize ambiguous spoken degree values before translation (`one twenty` -> `120`, `three sixty` -> `360`, `one hundred and ten` -> `110`, etc.), and apply a deterministic per-segment Tamil override map for defects the translation model repeatedly produced. Rebuild the final audio with zero overlap, zero content truncation and a 1.35x speed cap.
+- **Why:** The raw translation review contained material errors — `WHOLE` became `உலக சுகாதார அமைப்பு` (World Health Organization), `one twenty` became `ஒரு இருபது` (20), `non common arms` became `பொதுவான ஆயுதங்கள்` ("weapons"), one segment contained stray Bengali text, and 18 translations were long enough to force >1.35x speed-up when fitted without overlap.
+- **Implementation:** `translation_guard.py` owns `normalize_english_for_translation()` and `TRANSLATION_OVERRIDES`; `pipeline.translate_segment()` and `generate_translations_review.py` call both. `apply_overrides_and_resynth.py` applies the reviewed text, re-synthesizes only changed clips, then invokes `rebuild_speedfit.py` to place full clips at their original onsets with exact speed-up and no overlap. Tests cover number normalization, override selection and Tamil-script validation.
+- **Consequence:** 18 segments were corrected and re-synthesized; the final 43-segment mix has 0 overlaps, 0 s of cut content, max speed 1.3353x and all 43 SRT cues. The final video is `out_ta_new_004_synthmix/ta/video.ta.mp4`; the pre-override variants remain as `video.ta.overlap.mp4`, `video.ta.cut.mp4` and `video.ta.speedfit.mp4`.
+
+---
+
+## D52 — Integrated translation guards, review artifacts and fit policy
+
+- **Decision:** Make the translation guard, pre-TTS validation and no-overlap speed-fit part of the main pipeline instead of one-off scripts. Add `--fit-policy` (`stretch`, `speedfit-no-overlap`, `raw-overlap`), `--max-speed` (default 1.35) and `--translation-overrides`.
+- **Why:** The manual fix produced a correct final video but required four separate scripts. The user asked whether the pipeline itself could handle the issues discussed.
+- **Implementation:** `translation_guard.py` exposes `load_job_overrides()`, `resolve_translation_override()` and `validate_translation()`. `pipeline.py` loads caller-supplied overrides in `build_context()`, validates every translation before TTS, writes `translations_review.<lang>.json`, and implements all three fit policies inside `process_segment()`. `--fit-policy speedfit-no-overlap` is the default.
+- **Consequence:** One CLI invocation now produces a no-overlap, full-content dub with speed capped at 1.35, or fails the affected segment before spending TTS credit. Existing saved jobs are unaffected unless `resume` reuses an old fit file.
+
+---
+
+## D53 — Submission hygiene: no built-in demo text, clean recipe layout
+
+- **Decision:** Remove all target-language phrase maps from the core package. Reviewed translations are supplied only through `--translation-overrides`; an example file documents the format. Move one-off diagnostics, rebuild scripts and logs out of the recipe root into git-ignored `local_artifacts/`, remove the redundant top-level `bodhan_dub/` path shim, and document `pip install -e ".[dev]"` as the supported setup.
+- **Why:** The assignment makes "logic special-cased to your demo videos" an automatic fail and requires a clean `<recipe>/{README.md, pyproject.toml, .env.example, src/bodhan_dub, tests}` layout. Built-in Tamil strings and a 30-file root of ad-hoc scripts were therefore incompatible with submission even though they had been useful during development.
+- **Implementation:** `translation_guard.py` now ships only generic number normalization, script/number/bad-phrase validation and caller-supplied override loading. `translation_overrides.example.yaml` shows the YAML/JSON key forms (segment id or full English sentence). `README.md` was rewritten around the assignment's required sections; `.gitignore` now excludes all generated media, caches and `local_artifacts/`. `Dockerfile`, `README.md` and tests were updated for the `src` layout.
+- **Consequence:** The committed recipe contains no video-specific target text and no media. Hidden videos run on generic behavior unless the caller explicitly supplies a review file. The earlier corrected outputs remain locally under git-ignored `out_*` directories.
+
+---
+
+## D54 — Embedding-based speaker IDs replace the pitch proxy
+
+- **Decision:** Replace the spectral-centroid/ZCR speaker heuristic with optional SpeechBrain ECAPA-TDNN embeddings, conservative cosine clustering, confidence-based one-speaker fallback and timestamp-based segment mapping. Speaker IDs remain gender-neutral; voice selection uses deterministic library slots and keeps `voices.yaml` overrides authoritative.
+- **Why:** Acoustic brightness is not speaker identity, so the old path could split one presenter or merge two. The assignment asks for stable voices, not research-grade diarization or voice cloning.
+- **Implementation:** New `speaker.py` lazily loads and caches the model, resamples to 16 kHz, batches/L2-normalizes embeddings, clusters with documented thresholds, and degrades to one speaker on every failure. `build_segments` accepts a `speaker_map`; `build_context` clusters once per video and writes `speaker_detection` diagnostics to the report. `voices.choose_voice` maps speaker IDs to fixed library voices and treats `male`/`female` override keys as slot labels, not detected traits. The old helpers stay only for import compatibility and are no longer called by the pipeline.
+- **Consequence:** Speaker detection is optional (`pip install -e ".[speaker]"`), never a hard pipeline dependency. Offline tests with injected embeddings cover 1/2/3 speakers, weak evidence, short/empty audio, model failure, overrides, Tamil defaults and determinism. No real-video accuracy claim is made; synthetic comparison only shows the new path avoids two known failure modes of the old proxy.
+
 ---
 
 ## Open items
 
+- Add a leading-chunk guard for short non-speech transients that Indic-Transcribe turns into hallucinated words such as `No` (observed in `sample3.mp4`; `sample.mp4` is unaffected).
 - Full coverage rerun for hi/bn still needs additional Bodhan credit; lower `--max-workers` to 2–3 to avoid Groq 429s.
 - Native-speaker review of back-transcription CER still valuable (Indic-Transcribe's own CER is ~18%).
 - Optional stretch goals not implemented: Indic-OCR on-screen text, demucs-style vocal separation.

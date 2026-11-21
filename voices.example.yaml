@@ -1,6 +1,8 @@
-# Optional overrides. Without this file, one detected presenter uses the preferred
-# single voice (Anitha for Tamil by default), while two detected presenters switch
-# automatically: speaker 0 = lower-pitch/male, speaker 1 = higher-pitch/female.
+# Optional overrides. Without this file, one detected speaker uses the preferred
+# single voice (Anitha for Tamil by default), while multiple detected speakers use
+# a deterministic library order: speaker_0 = male slot, speaker_1 = female slot.
+# These keys are voice-slot labels, not inferred speaker gender; speaker IDs carry
+# no gender information. Per-speaker entries below take priority.
 hi:
   male: Amit
   female: Kavya

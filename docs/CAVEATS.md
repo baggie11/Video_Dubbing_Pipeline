@@ -5,11 +5,11 @@
 | Caveat | Impact | Mitigation |
 | --- | --- | --- |
 | Indic-Transcribe returns text only, no word timestamps or diarization. | Segment timings are derived from VAD/chunk boundaries and character counts, so they are approximate inside a chunk. | Chunks are split on silence; start times follow VAD. Documented in README. |
-| Speaker clustering is a 2-way pitch heuristic. | More than two speakers, or overlapping speech, may share a voice. | `voices.yaml` overrides; speaker consistency is a "where you can" requirement. |
+| Speaker grouping is conservative embedding clustering, capped at two by default. | More than two speakers, overlapping speech, very short turns or noisy audio can fall back to one voice. | Optional ECAPA model, configurable thresholds, `voices.yaml` overrides; speaker consistency remains a "where you can" requirement. |
 | Indic-Speak has a fixed voice library; no voice cloning. | Output is labelled AI-dubbed and cannot sound like the original speaker. | Explicitly required by the assignment. |
 | Indic-Speak style control is preview-quality. | Delivery may not perfectly match the source emotion. | Neutral `educational lecture` default; LLM may choose among a small allowed set. |
 | Back-transcription CER is computed with the same ASR model that has ~18% native CER. | CER overstates errors, especially for Indic scripts; thresholds are deliberately lenient. | Per-segment CER reported; QA-flagged segments accepted with a flag rather than dropped. |
-| Original non-speech audio is retained, not separated. | Music under speech is ducked to ≈−33 dB but not removed; vocals in music beds are not isolated. | Assignment requires keeping music/effects "where you can"; demucs/vocal separation is an optional stretch goal not implemented. |
+| Original non-speech audio is retained, not separated. | Music under speech is silenced inside speech windows but not isolated from sung vocals in the music bed. | Assignment requires keeping music/effects "where you can"; demucs/vocal separation is an optional stretch goal not implemented. |
 
 ## API / environment
 
@@ -39,9 +39,9 @@
 
 ## Current state of this workspace
 
-- Full run on `sample_data/English.mp4` produced all expected artifacts but **13 of 39 target segments were skipped** due to budget/rate limits (see `docs/RUN_NOTES.md`).
-- Audio mix was corrected to suppress original speech across **all** source speech windows; the three MP4s were rebuilt offline via `python -m bodhan_dub.remix`. No further API calls were made for the remix.
-- Post-remix measurement: skipped windows are ~32 dB quieter than the source, dubbed windows are at full level; durations unchanged at 329.267 s.
-- A/V sync is now independently measured: max onset offset 90/70/90 ms (hi/ta/bn), 26 segments, stream start delta 0 ms, duration delta 0.7 ms. All within target.
-- This particular clip has silent gaps rather than background music, so the "keep non-speech audio" behaviour is exercised mainly by the unit test; it remains active for music-heavy hidden videos.
-- Full coverage requires additional Bodhan credit and a rerun with lower concurrency; user elected to ship the partial output.
+- Final Tamil deliverable: `out_ta_new_004_synthmix/ta/video.ta.mp4` — 43/43 segments, 43 SRT cues, 0 overlaps, 0 s of cut content, max speed 1.3353×, 0 translations needing attention.
+- Audio mix silences original speech across **all** VAD source speech windows; the non-speech bed stays at 0.7 gain. This was verified after the earlier offline remix and remains the default.
+- `out_sample/` (sample 1) has a silent lead-in: VAD correctly starts at 3.5 s, so no narration is generated over the silence.
+- `out_sample3/` (sample 3) exposed a real edge case: VAD accepts a 0–0.94 s decaying transient as speech and Indic-Transcribe returns `No`. Probing showed the same `No` on a near-silence slice (1.0–2.2 s) and `No No No …` on 0–2.2 s, so this is an ASR hallucination rather than dialogue. A leading-chunk guard is the next planned mitigation.
+- Corrected translations are supplied through `--translation-overrides`; the core package intentionally contains no demo-specific target text.
+- Full hi/bn coverage for the long demo still requires additional Bodhan credit. Lower `--max-workers` to 2–3 when using a rate-limited LLM provider.

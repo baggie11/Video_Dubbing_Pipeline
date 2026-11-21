@@ -1,8 +1,12 @@
-"""Voice-activity detection and light speaker features.
+"""Voice-activity detection (plus legacy speaker helpers).
 
 Energy-based VAD with hysteresis keeps this recipe dependency-light and fully
 deterministic. Indic-Transcribe has no diarization or word timestamps, so VAD
 boundaries are the source of timing; see README for the rationale.
+
+``pitch_score`` and ``cluster_speakers`` are retained only for backwards
+compatibility. The pipeline uses ``speaker.py`` embeddings instead; the legacy
+functions are not called anywhere in the dubbing flow.
 """
 
 from __future__ import annotations

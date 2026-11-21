@@ -36,3 +36,25 @@ def test_invalid_single_speaker_voice_gender_is_rejected(tmp_path):
             input="sample.mp4", langs=["ta"], out=tmp_path / "out",
             voice_gender="other",
         )
+
+
+def test_fit_policy_defaults_and_validation(tmp_path):
+    settings = Settings(input="sample.mp4", langs=["ta"], out=tmp_path / "out")
+    assert settings.fit_policy == "speedfit-no-overlap"
+    assert settings.max_speed == 1.35
+    assert settings.translation_overrides is None
+
+    with pytest.raises(ValueError, match="fit policy"):
+        Settings(
+            input="sample.mp4", langs=["ta"], out=tmp_path / "out",
+            fit_policy="unknown",
+        )
+
+
+def test_translation_override_path_is_coerced(tmp_path):
+    settings = Settings(
+        input="sample.mp4", langs=["ta"], out=tmp_path / "out",
+        translation_overrides="overrides.yaml",
+    )
+    assert isinstance(settings.translation_overrides, Path)
+    assert settings.translation_overrides.name == "overrides.yaml"

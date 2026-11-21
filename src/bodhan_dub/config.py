@@ -104,6 +104,11 @@ STRETCH_MIN = 0.85
 STRETCH_MAX = 1.20
 DEFAULT_STYLE = "educational lecture"
 
+# Optional speaker-identification defaults. ECAPA is used only when the
+# optional SpeechBrain dependency is installed; otherwise the pipeline falls
+# back to one speaker without failing the dubbing run.
+DEFAULT_SPEAKER_MODEL = "speechbrain/spkrec-ecapa-voxceleb"
+
 
 def env_key(*names: str, required: bool = False) -> str | None:
     """Return the first non-empty environment variable among *names*."""
@@ -128,6 +133,23 @@ class Settings:
     code_mixed: bool = False
     style: str | None = None
     voice_gender: str = "female"
+    # Speaker identification. These are grouping thresholds, not gender clues.
+    speaker_backend: str = "ecapa"
+    speaker_model: str = DEFAULT_SPEAKER_MODEL
+    speaker_sample_rate: int = 16_000
+    speaker_device: str = "cpu"
+    speaker_cache_dir: Path | None = None
+    speaker_window_s: float = 2.5
+    speaker_window_overlap_s: float = 0.5
+    speaker_min_window_s: float = 0.8
+    speaker_max_windows: int = 64
+    speaker_max_speakers: int = 2
+    speaker_min_windows: int = 4
+    speaker_min_windows_per_cluster: int = 2
+    speaker_min_speech_s_per_cluster: float = 2.0
+    speaker_split_margin: float = 0.12
+    speaker_split_threshold: float = 0.82
+    speaker_min_confidence: float = 0.60
     max_workers: int = 4
     max_segment_workers: int = 4
     # Transport-level attempts inside each Bodhan client.
@@ -151,6 +173,11 @@ class Settings:
     min_segment_s: float = 1.0
     max_segment_s: float = 12.0
     max_text_chars: int = 180
+    comma_split_chars: int = 120
+    cleanup_max_tokens: int = 3000
+    fit_policy: str = "speedfit-no-overlap"
+    max_speed: float = 1.35
+    translation_overrides: Path | None = None
     segment_silence_threshold_s: float = 0.25
     boundary_padding_s: float = 0.08
     cache_dir: Path | None = None
@@ -168,6 +195,13 @@ class Settings:
         self.out = Path(self.out).expanduser().resolve()
         self.glossary = Path(self.glossary).expanduser().resolve() if self.glossary else None
         self.voices = Path(self.voices).expanduser().resolve() if self.voices else None
+        self.translation_overrides = (
+            Path(self.translation_overrides).expanduser().resolve() if self.translation_overrides else None
+        )
+        self.speaker_cache_dir = (
+            Path(self.speaker_cache_dir).expanduser().resolve()
+            if self.speaker_cache_dir else self.out / ".cache" / "speaker"
+        )
         self.cache_dir = Path(self.cache_dir).expanduser().resolve() if self.cache_dir else self.out / ".cache"
         self.work_dir = Path(self.work_dir).expanduser().resolve() if self.work_dir else Path(tempfile.gettempdir()) / "bodhan_dub"
         self.langs = [lang.strip().lower() for lang in self.langs if lang.strip()]
@@ -185,6 +219,27 @@ class Settings:
             raise ValueError(f"Unsupported style {self.style!r}. Choose from: {', '.join(sorted(STYLES))}")
         if self.voice_gender not in {"female", "male"}:
             raise ValueError(f"Unsupported voice gender {self.voice_gender!r}. Choose from: female, male")
+        if self.speaker_backend not in {"ecapa", "off"}:
+            raise ValueError(f"Unsupported speaker backend {self.speaker_backend!r}. Choose from: ecapa, off")
+        self.speaker_model = str(self.speaker_model)
+        self.speaker_sample_rate = max(8_000, int(self.speaker_sample_rate))
+        self.speaker_device = str(self.speaker_device or "cpu")
+        self.speaker_window_s = max(0.2, float(self.speaker_window_s))
+        self.speaker_min_window_s = min(
+            self.speaker_window_s, max(0.2, float(self.speaker_min_window_s))
+        )
+        self.speaker_window_overlap_s = min(
+            self.speaker_window_s * 0.9,
+            max(0.0, float(self.speaker_window_overlap_s)),
+        )
+        self.speaker_max_windows = max(1, int(self.speaker_max_windows))
+        self.speaker_max_speakers = min(4, max(1, int(self.speaker_max_speakers)))
+        self.speaker_min_windows = max(2, int(self.speaker_min_windows))
+        self.speaker_min_windows_per_cluster = max(2, int(self.speaker_min_windows_per_cluster))
+        self.speaker_min_speech_s_per_cluster = max(0.5, float(self.speaker_min_speech_s_per_cluster))
+        self.speaker_split_margin = max(0.0, float(self.speaker_split_margin))
+        self.speaker_split_threshold = min(1.0, max(0.0, float(self.speaker_split_threshold)))
+        self.speaker_min_confidence = min(1.0, max(0.0, float(self.speaker_min_confidence)))
         self.max_workers = max(1, int(self.max_workers))
         self.max_segment_workers = max(1, int(self.max_segment_workers))
         for field_name in (
@@ -204,11 +259,20 @@ class Settings:
         self.min_segment_s = max(0.1, float(self.min_segment_s))
         self.max_segment_s = max(self.min_segment_s, float(self.max_segment_s))
         self.max_text_chars = max(20, int(self.max_text_chars))
+        self.comma_split_chars = max(20, int(self.comma_split_chars))
+        self.cleanup_max_tokens = max(256, int(self.cleanup_max_tokens))
+        if self.fit_policy not in {"stretch", "speedfit-no-overlap", "raw-overlap"}:
+            raise ValueError(
+                f"Unsupported fit policy {self.fit_policy!r}. "
+                "Choose from: stretch, speedfit-no-overlap, raw-overlap"
+            )
+        self.max_speed = max(1.0, float(self.max_speed))
         self.segment_silence_threshold_s = max(0.0, float(self.segment_silence_threshold_s))
         self.boundary_padding_s = max(0.0, float(self.boundary_padding_s))
         self.job_id = str(self.job_id or uuid.uuid4().hex[:12])
         self.out.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.speaker_cache_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
     @property

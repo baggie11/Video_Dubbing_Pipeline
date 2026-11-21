@@ -1,7 +1,10 @@
 from types import SimpleNamespace
 
 from bodhan_dub.pipeline import ordered_transcript_text
-from bodhan_dub.segmentation import allocate_timings, build_chunks, llm_split, split_sentences
+from bodhan_dub.segmentation import (
+    allocate_timings, build_chunks, llm_split, split_long_pieces, split_on_capitals,
+    split_on_commas, split_sentences,
+)
 from bodhan_dub.vad import SpeechInterval
 
 
@@ -47,6 +50,58 @@ def test_transcript_text_is_independent_of_asr_completion_order():
     chunks = [SimpleNamespace(id="a"), SimpleNamespace(id="b")]
     assert ordered_transcript_text(chunks, {"b": "B", "a": "A"}) == "A B"
     assert ordered_transcript_text(chunks, {"a": "A", "b": "B"}) == "A B"
+
+
+def test_split_on_commas_only_touches_long_pieces():
+    short = "A short, clear sentence."
+    assert split_on_commas([short], threshold=120, max_chars=180) == [short]
+
+    long = (
+        "First, second, third, fourth, fifth, sixth, seventh, "
+        "eighth, ninth, tenth, eleventh, twelfth"
+    )
+    pieces = split_on_commas([long], threshold=40, max_chars=180)
+    assert len(pieces) > 1
+    assert " ".join(pieces) == long
+    assert all(len(piece) <= 180 for piece in pieces)
+
+
+def test_unpunctuated_asr_splits_on_capitals_without_breaking_number_phrases():
+    raw = (
+        "Period one of chapter six lines angles From class seven you already know "
+        "four kinds of angle An acute angle is less than ninety degrees a right angle "
+        "is exactly ninety degrees an obtuse angle is between ninety one eighty degrees "
+        "a straight angle is one eighty degrees This chapter is about lines the angles "
+        "they make parallel lines"
+    )
+    pieces = split_long_pieces(
+        split_on_commas(split_sentences(raw), threshold=120, max_chars=180),
+        max_chars=180,
+    )
+    assert len(pieces) > 1
+    assert " ".join(pieces) == raw
+    assert all(len(piece) <= 180 for piece in pieces)
+    # The cut can no longer fall between "ninety" and "one eighty degrees".
+    assert any("between ninety one eighty degrees" in piece for piece in pieces)
+    assert not any(piece.endswith("ninety") for piece in pieces)
+
+
+def test_capital_split_ignores_acronyms_and_short_fragments():
+    pieces = split_on_capitals(
+        "Open the GPS before class An obtuse angle is bigger than ninety degrees",
+        min_chars=12,
+    )
+    assert pieces == [
+        "Open the GPS before class",
+        "An obtuse angle is bigger than ninety degrees",
+    ]
+
+
+def test_punctuation_takes_precedence_over_capitals():
+    text = "First sentence here. Delhi is the capital. Third sentence follows."
+    assert split_sentences(text) == [
+        "First sentence here.", "Delhi is the capital.", "Third sentence follows.",
+    ]
 
 
 def test_timing_allocation_is_monotonic_and_complete():
