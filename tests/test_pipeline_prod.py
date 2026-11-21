@@ -1,10 +1,13 @@
+import json
+import re
 from pathlib import Path
 
 import pytest
 
-from bodhan_dub import pipeline
+from bodhan_dub import pipeline, vad
 from bodhan_dub.config import Settings
-from conftest import RecordingClients, make_test_video
+from bodhan_dub.speaker import SpeakerDetection
+from conftest import RecordingClients, make_test_video, wav_bytes
 
 
 def _settings(tmp_path: Path, **kwargs) -> Settings:
@@ -98,6 +101,142 @@ def test_concurrent_segments_keep_original_order(tmp_path, monkeypatch):
     assert clients.speak_calls == 3
 
 
+def test_cleaned_transcript_is_written_separately_and_used_for_dubbing(tmp_path, monkeypatch):
+    class PunctuatingLLM:
+        enabled = True
+
+        def ask_json(self, system, user, fallback, *, stage="", segment_id=""):
+            if stage == "rewrite":
+                pattern = re.compile(r"\[(c\d+_s\d+)\]\s*(.*?)\s*\[/\1\]", flags=re.DOTALL)
+                return {"text": pattern.sub(
+                    lambda m: f"[{m.group(1)}] {m.group(2).replace('Um, ', '').strip().capitalize()}. [/{m.group(1)}]",
+                    user,
+                )}
+            return fallback
+
+    clients = RecordingClients(source_text="Um, four plus five equals nine")
+    clients.llm = PunctuatingLLM()
+    result = _run(tmp_path, monkeypatch, clients, _settings(tmp_path, use_llm=True))
+    assert result["run"]["status"] == "ok", result["run"]
+
+    out = tmp_path / "out"
+    raw = json.loads((out / "transcript.en.json").read_text(encoding="utf-8"))
+    cleaned = json.loads((out / "transcript.en.cleaned.json").read_text(encoding="utf-8"))
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+
+    assert [(s["id"], s["start"], s["end"]) for s in raw["segments"]] == [
+        (s["id"], s["start"], s["end"]) for s in cleaned["segments"]
+    ]
+    assert "um" in raw["segments"][0]["text"].lower()
+    assert "um" not in cleaned["segments"][0]["text"].lower()
+    assert cleaned["segments"][0]["text"].endswith(".")
+    assert report["transcript_cleanup"]["strategy"] == "batched_segment_rewrite"
+    assert report["transcript_cleanup"]["changed"] == 1
+    assert report["transcript_cleanup"]["fallbacks"] == 0
+
+    record = result["languages"]["hi"]["segments"][0]
+    assert record["source_text"] == cleaned["segments"][0]["text"]
+    assert "um" in record["raw_source_text"].lower()
+
+
+def test_default_fit_policy_is_no_overlap_and_records_fit_action(tmp_path, monkeypatch):
+    clients = RecordingClients()
+    result = _run(tmp_path, monkeypatch, clients, _settings(tmp_path))
+    assert result["run"]["status"] == "ok", result["run"]
+    hi = result["languages"]["hi"]
+    assert hi["fit_policy"] == "speedfit-no-overlap"
+    assert hi["overlaps"] == 0
+    assert all(record["fit_action"] == "bounded_speed_up" for record in hi["segments"])
+    assert all(record["status"] == "ok" for record in hi["segments"])
+
+
+def test_speedfit_blocks_clip_over_max_speed(tmp_path, monkeypatch):
+    clients = RecordingClients()
+
+    def long_speak(*args, **kwargs):
+        clients.speak_calls += 1
+        return wav_bytes(6.0)
+
+    clients._speak = long_speak
+    result = _run(tmp_path, monkeypatch, clients, _settings(tmp_path, max_speed=1.2))
+    assert result["run"]["status"] == "ok", result["run"]
+    hi = result["languages"]["hi"]
+    assert hi["skipped_segments"] == 1
+    assert "speed_limit_exceeded" in hi["segments"][0]["error"]
+    # The over-budget clip is retried with a shorter English source before it is
+    # skipped; the already-paid translation is still kept for review/subtitles.
+    assert clients.speak_calls == _settings(tmp_path, max_speed=1.2).max_seg_attempts
+    assert hi["segments"][0]["translation"] == clients.translation
+    assert hi["segments"][0]["translation_status"] == "ok"
+    assert hi["missing_translations"] == 0
+    assert hi["skipped_with_translation"] == 1
+
+
+def test_speedfit_recovers_over_budget_clip_by_condensing_english(tmp_path, monkeypatch):
+    clients = RecordingClients(source_text="Blah, it's super salty.")
+
+    def translating(text, target_language, *, script, segment_id="", max_output_tokens=None):
+        clients.translate_calls += 1
+        short = "Very salty" in text
+        return {
+            "translation": "नमक" if short else "नमस्ते शिक्षक",
+            "truncated": False, "usage": {"completion_tokens": 10},
+        }
+
+    def shrinking_speak(text, *args, **kwargs):
+        clients.speak_calls += 1
+        return wav_bytes(6.0 if len(text) > 8 else 0.6)
+
+    clients._translate = translating
+    clients._speak = shrinking_speak
+    clients.llm = type("ShorteningLLM", (), {
+        "enabled": True,
+        "ask_json": lambda self, system, user, fallback, **kwargs: (
+            {"text": "Very salty."} if kwargs.get("stage") == "condense" else fallback
+        ),
+    })()
+
+    result = _run(
+        tmp_path, monkeypatch, clients,
+        _settings(tmp_path, max_speed=1.2, use_llm=True),
+    )
+    hi = result["languages"]["hi"]
+    assert hi["skipped_segments"] == 0
+    record = hi["segments"][0]
+    assert record["status"] == "ok"
+    assert record["source_condensed"] == "Very salty."
+    assert record["retries_by_stage"]["timing"] == 1
+    assert "warn_source_condensed" in record["translation_notes"]
+    assert record["translation"] == "नमक"
+    assert hi["missing_translations"] == 0
+
+
+def test_missing_translation_is_reported_not_silently_dropped(tmp_path, monkeypatch):
+    clients = RecordingClients()
+    clients._translate = lambda *args, **kwargs: (_ for _ in ()).throw(
+        RuntimeError("Indic-Translate returned empty text")
+    )
+    result = _run(tmp_path, monkeypatch, clients, _settings(tmp_path))
+    hi = result["languages"]["hi"]
+    assert hi["missing_translations"] == 1
+    assert hi["segments"][0]["translation_status"] == "missing"
+    assert hi["segments"][0]["translation"] == ""
+    assert "empty text" in hi["segments"][0]["error"]
+
+
+def test_translation_validation_blocks_tts(tmp_path, monkeypatch):
+    clients = RecordingClients(
+        source_text="Read the whole chapter.",
+        translation="இன்று உலக சுகாதார அமைப்பு பயன்படுத்துகிறது.",
+    )
+    result = _run(tmp_path, monkeypatch, clients, _settings(tmp_path, langs=["ta"]))
+    assert result["run"]["status"] == "ok", result["run"]
+    ta = result["languages"]["ta"]
+    assert ta["skipped_segments"] == 1
+    assert "invalid_translation" in ta["segments"][0]["error"]
+    assert clients.speak_calls == 0
+
+
 def test_resume_reuses_completed_translation_and_tts(tmp_path, monkeypatch):
     clients = RecordingClients()
     settings = _settings(tmp_path, keep_intermediate=True)
@@ -129,3 +268,38 @@ def test_resume_reuses_completed_translation_and_tts(tmp_path, monkeypatch):
     assert resumed_clients.translate_calls == 0
     assert resumed_clients.speak_calls == 0
     assert all("translation" in r.get("cached_stages", []) for r in result["languages"]["hi"]["segments"])
+
+
+def test_embedding_speaker_map_drives_segment_voices(tmp_path, monkeypatch):
+    clients = RecordingClients(source_text="First speaker here. Second speaker there.")
+    detection = SpeakerDetection(
+        speaker_count=2,
+        speakers={"speaker_0": {"confidence": 0.9}, "speaker_1": {"confidence": 0.9}},
+        assignments=[(0.0, 1.5, 0), (1.5, 3.1, 1)],
+        diagnostics={
+            "backend": "test", "embedding_windows": 2,
+            "cluster_sizes": [1, 1], "confidence": 0.9, "fallback": "",
+        },
+    )
+    monkeypatch.setattr(pipeline, "identify_speakers", lambda *args, **kwargs: detection)
+
+    result = _run(tmp_path, monkeypatch, clients, _settings(tmp_path))
+    assert result["run"]["status"] == "ok", result["run"]
+    records = result["languages"]["hi"]["segments"]
+    assert {record["speaker"] for record in records} == {0, 1}
+    assert len({record["voice"] for record in records}) == 2
+    assert result["speaker_detection"]["speaker_count"] == 2
+
+
+def test_pipeline_does_not_use_legacy_pitch_heuristic(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("legacy pitch-based speaker heuristic was called")
+
+    monkeypatch.setattr(vad, "pitch_score", forbidden)
+    monkeypatch.setattr(vad, "cluster_speakers", forbidden)
+    result = _run(
+        tmp_path, monkeypatch, RecordingClients(),
+        _settings(tmp_path, speaker_backend="off"),
+    )
+    assert result["run"]["status"] == "ok", result["run"]
+    assert result["speaker_detection"]["speaker_count"] == 1

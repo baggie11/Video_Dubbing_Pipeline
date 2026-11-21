@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import random
@@ -28,22 +29,42 @@ from .media import (
     probe,
     read_wav,
     slice_wav,
+    time_stretch,
+    trim_silence,
     write_wav,
 )
 from .qa import assess, qa_plan
 from .report import Report, cost_breakdown
+from .rewrite import rewrite_segments
 from .retries import stage_retry
 from .segmentation import Chunk, SegmentationConfig, Transcript, build_chunks, build_segments
+from .speaker import SpeakerDetection, identify_speakers
 from .state import JobState
 from .sync import measure_segment_sync, measure_stream_alignment, retime_segments_to_onsets
+from .translation_guard import (
+    load_job_overrides,
+    normalize_english_for_translation,
+    resolve_translation_override,
+    validate_translation,
+)
 from .timing import apply_fit, plan_fit
-from .vad import SpeechInterval, cluster_speakers, detect_speech, pitch_score
+from .vad import SpeechInterval, detect_speech
 from .voices import choose_voice, load_voice_overrides
 
 
 class SynthesisValidationError(RuntimeError):
     status = 500
     code = "invalid_audio"
+
+
+class TranslationValidationError(RuntimeError):
+    status = 422
+    code = "invalid_translation"
+
+
+class SpeedLimitError(RuntimeError):
+    status = 422
+    code = "speed_limit_exceeded"
 
 
 @dataclass
@@ -57,13 +78,16 @@ class Context:
     audio: np.ndarray
     sr: int
     transcript: Transcript
+    raw_texts: dict[str, str]
     glossary: Glossary
     voice_overrides: dict[str, Any]
     original_audio: Path | None
     intervals: list[SpeechInterval]
+    speakers: SpeakerDetection
     speaker_count: int
     ledger: CostLedger
     state: JobState
+    job_translation_overrides: dict[str, str]
 
 
 def srt_timestamp(seconds: float) -> str:
@@ -93,29 +117,70 @@ def write_srt(records: list[dict[str, Any]], path: Path) -> Path:
     return path
 
 
-def condense_english(text: str, clients: Clients, logger: logging.Logger, segment_id: str) -> str:
+def keep_translation_on_record(
+    record: dict[str, Any],
+    translation: str,
+    english: str,
+    notes: list[str] | None = None,
+) -> None:
+    """Store target text as soon as Indic-Translate returns it.
+
+    A later stage (TTS, timing fit, QA) may still fail or skip the segment. The
+    reviewed translation is billable, deterministic output and must not vanish
+    from segments.json / translations_review.json because of that.
+    """
+    record["translation"] = translation
+    record["expected_text"] = english
+    record["expected_translated_text"] = translation
+    if notes is not None:
+        record["translation_notes"] = list(notes)
+
+
+def condense_english(
+    text: str,
+    clients: Clients,
+    logger: logging.Logger,
+    segment_id: str,
+    target_s: float | None = None,
+) -> str:
     """Ask the LLM for a shorter ENGLISH sentence; never let it write target text."""
     words = text.split()
-    fallback = " ".join(words[: max(4, int(len(words) * 0.7))])
+    fillers = {"blah", "blah,", "um", "um,", "uh", "uh,", "well", "well,"}
+    if len(words) > 2 and words[0].strip(",.").lower() in fillers:
+        words = words[1:]
+    keep = len(words) if len(words) <= 4 else max(2, int(len(words) * 0.7))
+    fallback = " ".join(words[:keep]).strip()
+    if target_s is not None and target_s < 2.0 and len(words) > 2:
+        fallback = " ".join(words[: max(2, len(words) - 1)])
     system = (
         "Shorten the following English sentence for a dubbing time slot. Keep the facts, names, "
         "numbers and terminology. Return ONLY JSON: {\"text\": \"...\"}. Output English only."
     )
+    if target_s is not None:
+        system += f" Aim for about {max(1, round(target_s))} seconds of speech."
     result = clients.llm.ask_json(system, text, {"text": fallback}, stage="condense", segment_id=segment_id)
     candidate = str(result.get("text", "")).strip() if isinstance(result, dict) else ""
     if not candidate or len(candidate) >= len(text) or any(ord(char) > 127 for char in candidate):
         return fallback
-    logger.info("English source condensed", extra={"stage": "condense", "segment_id": segment_id, "from": len(text), "to": len(candidate)})
+    logger.info("English source condensed", extra={
+        "stage": "condense", "segment_id": segment_id,
+        "from": len(text), "to": len(candidate), "target_s": target_s,
+    })
     return candidate
 
 
 def translate_with_truncation_check(clients: Clients, english: str, lang: str, script: str, segment_id: str) -> dict[str, Any]:
-    result = clients.translate.translate(english, lang, script=script, segment_id=segment_id)
+    # Spoken values like "one twenty" are read as 20 by the translation model;
+    # send canonical digits while keeping the cleaned English record untouched.
+    translation_input = normalize_english_for_translation(english)
+    result = clients.translate.translate(translation_input, lang, script=script, segment_id=segment_id)
     for _ in range(2):
         if not result.get("truncated"):
             break
-        budget = max(256, len(english) * 6)
-        result = clients.translate.translate(english, lang, script=script, segment_id=segment_id, max_output_tokens=budget)
+        budget = max(256, len(translation_input) * 6)
+        result = clients.translate.translate(
+            translation_input, lang, script=script, segment_id=segment_id, max_output_tokens=budget
+        )
     return result
 
 
@@ -131,7 +196,10 @@ def translate_segment(
     english: str,
     lang: str,
     segment_id: str,
-) -> tuple[str, int]:
+    source_text: str | None = None,
+) -> tuple[str, int, list[str]]:
+    raw_english = source_text if source_text is not None else english
+
     def call(_: int) -> tuple[str, int]:
         result = translate_with_truncation_check(ctx.clients, english, lang, ctx.settings.script, segment_id)
         text = str(result.get("translation", "")).strip()
@@ -149,8 +217,20 @@ def translate_segment(
         logical_id=f"{lang}:{segment_id}:translation",
         **_stage_retry_settings(ctx.settings),
     )
-    ctx.state.set(lang, segment_id, "TRANSLATED", translation=text, source_text=english)
-    return text, tokens
+    text, override_source = resolve_translation_override(
+        segment_id, raw_english, text, ctx.job_translation_overrides
+    )
+    notes = validate_translation(raw_english, text, lang)
+    if override_source:
+        notes.append(f"translation_override:{override_source}")
+    blocking = [note for note in notes if note.startswith("error_")]
+    if blocking:
+        raise TranslationValidationError("; ".join(blocking))
+    ctx.state.set(
+        lang, segment_id, "TRANSLATED",
+        translation=text, source_text=raw_english, translation_notes=notes,
+    )
+    return text, tokens, notes
 
 
 def synthesize_segment(
@@ -251,28 +331,70 @@ def build_context(settings: Settings, logger: logging.Logger, clients: Clients, 
                 logger.error("chunk transcription failed", extra={"stage": SOURCE_ASR, "chunk_id": chunk_id, "error": str(exc)})
                 texts[chunk_id] = ""
 
-    scores = {chunk.id: pitch_score(audio[int(chunk.start * sr): int(chunk.end * sr)], sr) for chunk in chunks}
-    labels_list = cluster_speakers(list(scores.values()))
-    speaker_count = len(set(labels_list)) or 1
-    logger.info("speaker count resolved", extra={"stage": "speaker", "count": speaker_count})
-    speaker_labels = {chunk.id: label for chunk, label in zip(chunks, labels_list)}
+    speakers = identify_speakers(audio, sr, intervals, settings, logger=logger)
+    speaker_count = speakers.speaker_count
+    report.set_speakers(speakers.to_dict())
     config = SegmentationConfig.from_settings(settings)
-    transcript = build_segments(chunks, texts, speaker_labels, clients.llm, logger, config=config)
+    raw_transcript = build_segments(
+        chunks, texts, None, clients.llm, logger,
+        config=config, split_with_llm=False, speaker_map=speakers,
+    )
+    # Timing is already correct here. Rewrite only the text inside each segment;
+    # segment ids and their VAD-derived windows are left untouched.
+    transcript = copy.deepcopy(raw_transcript)
+    rewrite = rewrite_segments(
+        transcript.segments, clients.llm, logger,
+        max_tokens=settings.cleanup_max_tokens,
+    )
+    for segment in transcript.segments:
+        segment.text = rewrite.texts.get(segment.id, segment.text)
+    rewrite_stats = {
+        "enabled": bool(getattr(clients.llm, "enabled", False)),
+        "max_tokens": settings.cleanup_max_tokens,
+        "strategy": "batched_segment_rewrite",
+        "segments": len(rewrite.results),
+        "batches": len(rewrite.batches),
+        "llm_calls": rewrite.calls,
+        "changed": sum(1 for result in rewrite.results.values() if result.changed),
+        "raw_chars": sum(result.raw_chars for result in rewrite.results.values()),
+        "cleaned_chars": sum(result.rewritten_chars for result in rewrite.results.values()),
+        "fallbacks": sum(
+            1 for result in rewrite.results.values()
+            if result.reason.startswith("rejected")
+            or result.reason in {"empty_llm_output", "batch_parse_failed"}
+        ),
+        "segments_detail": {
+            segment_id: result.to_dict() for segment_id, result in rewrite.results.items()
+        },
+    }
+    retime_segments_to_onsets(raw_transcript.segments, audio, sr)
     retimed = retime_segments_to_onsets(transcript.segments, audio, sr)
     if retimed:
         logger.info("segment starts snapped to speech onsets", extra={"stage": "segment", "retimed": retimed})
-    transcript_path = settings.out / "transcript.en.json"
-    transcript_path.write_text(json.dumps(transcript.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-    report.set_transcript(transcript.to_dict())
-    logger.info("transcript written", extra={"stage": "segment", "segments": len(transcript.segments), "path": str(transcript_path)})
+    raw_path = settings.out / "transcript.en.json"
+    raw_path.write_text(json.dumps(raw_transcript.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    cleaned_path = settings.out / "transcript.en.cleaned.json"
+    cleaned_path.write_text(json.dumps(transcript.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    report.set_transcript(
+        raw_transcript.to_dict(), cleaned=transcript.to_dict(), cleanup=rewrite_stats,
+    )
+    logger.info("transcripts written", extra={
+        "stage": "segment", "segments": len(transcript.segments),
+        "batches": len(rewrite.batches),
+        "raw_path": str(raw_path), "cleaned_path": str(cleaned_path),
+    })
 
-    glossary = build_glossary(ordered_transcript_text(chunks, texts), settings.glossary, clients.llm, logger)
+    glossary = build_glossary(
+        " ".join(segment.text for segment in transcript.segments),
+        settings.glossary, clients.llm, logger,
+    )
     original_audio = extract_audio_48k(settings.input, settings.work_dir / f"{work_key}_original48k.wav")
     return Context(
         settings=settings, logger=logger, clients=clients, report=report, meta=meta,
-        wav16=wav16, audio=audio, sr=sr, transcript=transcript, glossary=glossary,
+        wav16=wav16, audio=audio, sr=sr, transcript=transcript, raw_texts=texts, glossary=glossary,
         voice_overrides=load_voice_overrides(settings.voices), original_audio=original_audio,
-        intervals=intervals, speaker_count=speaker_count, ledger=ledger,
+        intervals=intervals, speakers=speakers, speaker_count=speaker_count, ledger=ledger,
+        job_translation_overrides=load_job_overrides(settings.translation_overrides),
         state=JobState(
             settings.out, settings.job_id, settings.langs,
             [segment.id for segment in transcript.segments], resume=settings.resume,
@@ -296,6 +418,7 @@ def process_segment(
     segment: Any,
     voice: Any,
     sample_reasons: dict[str, str],
+    available_target_s: float,
 ) -> dict[str, Any]:
     settings = ctx.settings
     segment_id = segment.id
@@ -307,57 +430,130 @@ def process_segment(
 
     record: dict[str, Any] = {
         "id": segment_id, "start": segment.start, "end": segment.end,
-        "source_text": segment.text, "speaker": segment.speaker,
+        "source_text": segment.text,
+        "raw_source_text": ctx.raw_texts.get(segment.chunk_id, ""),
+        "speaker": segment.speaker,
         "voice": voice.voice, "translation": "", "expected_text": "",
-        "audio_duration_s": 0.0, "speed": 1.0, "fit_action": "",
+        "translation_notes": [],
+        "audio_duration_s": 0.0, "speed": 1.0, "fit_action": "", "placed_s": 0.0,
         "qa": None, "qa_status": "not_selected", "qa_reason": "",
         "expected_translated_text": "", "back_transcript": "",
         "similarity": None, "audio_validation": None,
+        "translation_status": "missing", "tts_input_chars": 0,
         "retries": 0, "retries_by_stage": {}, "status": "failed", "error": "",
         "cached_stages": [], "processing_s": 0.0,
     }
     retries_by_stage: dict[str, int] = {}
     english = ctx.glossary.english_side(segment.text)
+    record["expected_text"] = english
     target_s = max(0.2, segment.end - segment.start)
 
     state = ctx.state.get(lang, segment_id)
     translation = str(state.get("translation", "")) if ctx.settings.resume else ""
+    record["translation_notes"] = list(state.get("translation_notes") or [])
     reused = _reuse_fitted(ctx, lang, segment_id)
     synth_path = work / f"{segment_id}_synth.wav"
+    speed = 1.0
 
     try:
         if translation and ctx.state.reached(lang, segment_id, "TRANSLATED"):
             record["cached_stages"].append("translation")
         else:
-            translation, tokens = translate_segment(ctx, english, lang, segment_id)
+            translation, tokens, notes = translate_segment(
+                ctx, english, lang, segment_id, source_text=segment.text,
+            )
             record["translation_tokens"] = tokens
+            record["translation_notes"] = notes
+        keep_translation_on_record(record, translation, english, record["translation_notes"])
 
         if reused and ctx.state.reached(lang, segment_id, "SYNTHESIZED"):
             record["cached_stages"].append("tts")
             fitted_path = reused
             fitted_rel = str(fitted_path.relative_to(settings.out)).replace("\\", "/")
+            record["placed_s"] = round(record.get("audio_duration_s") or target_s, 3)
         else:
             for timing_attempt in range(1, settings.max_seg_attempts + 1):
+                record["tts_input_chars"] += len(translation)
                 synth_path = synthesize_segment(
                     ctx, translation, voice.voice, voice.style or None, lang, segment_id, synth_path,
                 )
                 audio_raw, sr_raw = read_wav(synth_path, target_sr=24000)
-                plan = plan_fit(len(audio_raw) / max(sr_raw, 1), target_s)
-                record["fit_action"] = plan.action
-                if plan.action == "condense" and timing_attempt < settings.max_seg_attempts:
-                    retries_by_stage["timing"] = retries_by_stage.get("timing", 0) + 1
-                    record["retries"] += 1
-                    english = condense_english(segment.text, ctx.clients, ctx.logger, segment_id)
-                    translation, tokens = translate_segment(ctx, english, lang, segment_id)
-                    record["translation_tokens"] = record.get("translation_tokens", 0) + tokens
-                    continue
-                fitted, speed = apply_fit(audio_raw, sr_raw, target_s, plan)
+
+                if settings.fit_policy == "raw-overlap":
+                    fitted, _ = trim_silence(audio_raw)
+                    speed = 1.0
+                    record["fit_action"] = "raw_synth_no_stretch"
+                elif settings.fit_policy == "speedfit-no-overlap":
+                    fit_target_s = max(0.2, available_target_s)
+                    trimmed, _ = trim_silence(audio_raw)
+                    fitted_s = len(trimmed) / max(sr_raw, 1)
+                    speed = max(1.0, fitted_s / fit_target_s)
+                    if speed > settings.max_speed + 1e-6:
+                        shortened = ""
+                        if timing_attempt < settings.max_seg_attempts:
+                            shortened = condense_english(
+                                segment.text, ctx.clients, ctx.logger, segment_id,
+                                target_s=fit_target_s,
+                            )
+                        if shortened.strip() and shortened.strip() != str(segment.text).strip():
+                            retries_by_stage["timing"] = retries_by_stage.get("timing", 0) + 1
+                            record["retries"] += 1
+                            record["source_condensed"] = shortened
+                            english = ctx.glossary.english_side(shortened)
+                            translation, tokens, notes = translate_segment(
+                                ctx, english, lang, segment_id, source_text=segment.text,
+                            )
+                            record["translation_tokens"] = record.get("translation_tokens", 0) + tokens
+                            keep_translation_on_record(
+                                record, translation, english,
+                                list(notes) + ["warn_source_condensed"],
+                            )
+                            continue
+                        raise SpeedLimitError(
+                            f"segment needs {speed:.3f}x to fit {fit_target_s:.2f}s "
+                            f"(max {settings.max_speed:.3f}x)"
+                        )
+                    fitted = time_stretch(trimmed, sr_raw, speed)
+                    target_samples = int(round(fit_target_s * sr_raw))
+                    if len(fitted) < target_samples:
+                        fitted = np.pad(fitted, (0, target_samples - len(fitted)))
+                    else:
+                        fitted = fitted[:target_samples]
+                    record["fit_action"] = "bounded_speed_up"
+                else:
+                    plan = plan_fit(len(audio_raw) / max(sr_raw, 1), target_s)
+                    record["fit_action"] = plan.action
+                    if plan.action == "condense" and timing_attempt < settings.max_seg_attempts:
+                        shortened = condense_english(
+                            segment.text, ctx.clients, ctx.logger, segment_id, target_s=target_s,
+                        )
+                        if shortened.strip() and shortened.strip() != str(segment.text).strip():
+                            retries_by_stage["timing"] = retries_by_stage.get("timing", 0) + 1
+                            record["retries"] += 1
+                            record["source_condensed"] = shortened
+                            english = ctx.glossary.english_side(shortened)
+                            translation, tokens, notes = translate_segment(
+                                ctx, english, lang, segment_id, source_text=segment.text,
+                            )
+                            record["translation_tokens"] = record.get("translation_tokens", 0) + tokens
+                            keep_translation_on_record(
+                                record, translation, english,
+                                list(notes) + ["warn_source_condensed"],
+                            )
+                            continue
+                    fitted, speed = apply_fit(audio_raw, sr_raw, target_s, plan)
+
                 write_wav(fitted_path, fitted, sr_raw)
+                record["placed_s"] = round(len(fitted) / sr_raw, 3)
                 fitted_rel = str(fitted_path.relative_to(settings.out)).replace("\\", "/")
                 break
 
+        expected_duration_s = (
+            None if settings.fit_policy == "raw-overlap"
+            else (available_target_s if settings.fit_policy == "speedfit-no-overlap" else target_s)
+        )
         validation = validate_audio_file(
-            fitted_path, expected_sr=24000, expected_duration_s=target_s,
+            fitted_path, expected_sr=24000, expected_duration_s=expected_duration_s,
             duration_tolerance_s=0.5,
         )
         record["audio_validation"] = validation.to_dict()
@@ -368,8 +564,9 @@ def process_segment(
 
         audio, sr = read_wav(fitted_path, target_sr=24000)
         record.update({
-            "speed": round(speed, 4) if "speed" in locals() else 1.0,
+            "speed": round(speed, 4),
             "audio_duration_s": round(len(audio) / sr, 3),
+            "placed_s": round(len(audio) / sr, 3),
         })
 
         synth_flags: dict[str, str] = {}
@@ -406,21 +603,21 @@ def process_segment(
             record["qa_status"] = "skipped"
             ctx.state.set(lang, segment_id, "COMPLETED")
 
-        record.update({
-            "translation": translation,
-            "expected_text": english,
-            "expected_translated_text": translation,
-            "status": "ok" if record["qa_status"] != "failed" else "ok_qa_flagged",
-        })
+        keep_translation_on_record(record, translation, english, record["translation_notes"])
+        record["status"] = "ok" if record["qa_status"] != "failed" else "ok_qa_flagged"
     except Exception as exc:
         record["status"] = "skipped"
-        record["error"] = f"{type(exc).__name__}: {exc}"
+        code = str(getattr(exc, "code", "") or "")
+        record["error"] = f"{code}: {exc}" if code else f"{type(exc).__name__}: {exc}"
         ctx.state.fail(lang, segment_id, "FAILED", record["error"])
         ctx.logger.error("segment attempt failed", extra={
             "stage": "segment", "lang": lang, "segment_id": segment_id,
             "error": record["error"],
         })
     finally:
+        record["translation_status"] = (
+            "ok" if str(record.get("translation", "")).strip() else "missing"
+        )
         record["retries_by_stage"] = retries_by_stage
         record["processing_s"] = round(time.perf_counter() - started, 3)
     return record
@@ -461,11 +658,22 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
         seed=settings.qa_seed,
     )
 
+    ordered_segments = list(ctx.transcript.segments)
+    available_targets: dict[str, float] = {}
+    for index, segment in enumerate(ordered_segments):
+        next_start = (
+            float(ordered_segments[index + 1].start)
+            if index + 1 < len(ordered_segments)
+            else float(ctx.meta["duration"])
+        )
+        available_targets[segment.id] = max(0.2, next_start - float(segment.start))
+
     futures: list[Any] = []
     with ThreadPoolExecutor(max_workers=settings.max_segment_workers) as pool:
-        for segment in ctx.transcript.segments:
+        for segment in ordered_segments:
             futures.append(pool.submit(
-                process_segment, ctx, lang, segment, voice_plans[segment.speaker], sample_reasons,
+                process_segment, ctx, lang, segment, voice_plans[segment.speaker],
+                sample_reasons, available_targets[segment.id],
             ))
         processed = [future.result() for future in futures]
 
@@ -473,7 +681,7 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
         records.append(record)
         usage["translation_tokens"] += int(record.get("translation_tokens", 0))
         if "tts" not in record.get("cached_stages", []):
-            usage["tts_chars"] += len(record.get("translation", ""))
+            usage["tts_chars"] += int(record.get("tts_input_chars", 0))
         if record.get("qa") and "qa" not in record.get("cached_stages", []):
             usage["qa_audio_s"] += max(0.2, segment.end - segment.start)
         fitted = work / f"{segment.id}_fit.wav"
@@ -488,6 +696,32 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
         "segments": records,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     write_srt(records, lang_dir / f"subtitles.{lang}.srt")
+
+    translation_review_path = lang_dir / f"translations_review.{lang}.json"
+    translation_review_path.write_text(json.dumps({
+        "language": lang,
+        "source_cleaned_transcript": str(settings.out / "transcript.en.cleaned.json"),
+        "fit_policy": settings.fit_policy,
+        "max_speed": settings.max_speed,
+        "entries": [
+            {
+                "id": record["id"],
+                "start": record["start"],
+                "end": record["end"],
+                "source_text": record["source_text"],
+                "translation": record["translation"],
+                "status": (
+                    "missing_translation"
+                    if not str(record.get("translation", "")).strip()
+                    else "needs_attention"
+                    if any(note.startswith("error_") for note in record.get("translation_notes", []))
+                    else "review"
+                ),
+                "notes": record.get("translation_notes", []),
+            }
+            for record in records
+        ],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     mixed = build_audio_track(
         placements, ctx.original_audio, work / "mixed.wav", ctx.meta["duration"], logger,
@@ -508,6 +742,11 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
         "max_offset_ms": sync["max_abs_ms"], "stream_aligned": alignment.get("aligned"),
     })
 
+    overlaps = sum(
+        1 for first, second in zip(records, records[1:])
+        if float(first.get("start", 0)) + float(first.get("placed_s") or 0)
+        > float(second.get("start", 0)) + 0.001
+    )
     qa_records = [r for r in records if r.get("qa")]
     cer_values = [r["qa"]["cer"] for r in qa_records if "cer" in r["qa"]]
     cost = cost_breakdown(usage["qa_audio_s"], usage["translation_tokens"], usage["tts_chars"])
@@ -532,16 +771,33 @@ def run_language(ctx: Context, lang: str) -> dict[str, Any]:
         "video": str(video_out.relative_to(settings.out)),
         "subtitles": str((lang_dir / f"subtitles.{lang}.srt").relative_to(settings.out)),
         "segments_file": str(segments_path.relative_to(settings.out)),
+        "translation_review": str(translation_review_path.relative_to(settings.out)),
+        "fit_policy": settings.fit_policy,
+        "max_speed": settings.max_speed,
+        "overlaps": overlaps,
         "total_segments": len(records),
         "dubbed_segments": sum(1 for r in records if r["status"].startswith("ok")),
         "skipped_segments": sum(1 for r in records if r["status"] == "skipped"),
+        "missing_translations": sum(
+            1 for r in records if r.get("translation_status") == "missing"
+        ),
+        "skipped_with_translation": sum(
+            1 for r in records
+            if r.get("status") == "skipped" and str(r.get("translation", "")).strip()
+        ),
         "max_start_offset_ms": sync["max_abs_ms"] or 0,
         "mean_start_offset_ms": sync["mean_abs_ms"] or 0,
         "sync_measured_segments": sync["measured"],
         "sync_offsets_ms": sync["offsets_ms"],
         "sync_per_segment": sync["per_segment"],
         "stream_alignment": alignment,
-        "speed_violations": sum(1 for r in records if r.get("speed") and not (0.85 <= r["speed"] <= 1.20)),
+        "speed_violations": sum(
+            1 for r in records
+            if r.get("speed") and (
+                r["speed"] > settings.max_speed + 1e-6
+                or (settings.fit_policy == "stretch" and r["speed"] < 0.85)
+            )
+        ),
         "mean_cer": round(sum(cer_values) / max(1, len(cer_values)), 4),
         "qa_mode": settings.qa_mode,
         "qa_calls": len(qa_records),
