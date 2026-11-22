@@ -70,38 +70,6 @@ Generated media, caches, logs, coverage files, editor/OS scratch files and local
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    V["Input Video<br/>MP4 / MOV / MKV / WebM"]
-    F["FFmpeg<br/>Probe + 16 kHz Mono WAV"]
-    VAD["Energy VAD<br/>20 ms RMS + hysteresis<br/>Speech Intervals"]
-    SPK["Speaker ID<br/>ECAPA-TDNN embeddings<br/>cosine clusters + confidence"]
-    CH["Chunk Builder<br/>≤ 30 s, silence-aware"]
-    STT["Indic-Transcribe<br/>BODHAN_TRANSCRIBE_KEY"]
-    RAW["transcript.en.json<br/>raw ASR"]
-    SEG["Segmenter<br/>sentence + comma split<br/>VAD-snapped timings"]
-    REWRITE["Batched LLM Rewrite<br/>English only, token-guard"]
-    CLEAN["transcript.en.cleaned.json<br/>fixed IDs + timings"]
-    GLOSS["Glossary + Voice Policy"]
-    LANG{"Per-language Workers<br/>bounded segment concurrency"}
-
-    GUARD["Translation Guard<br/>degree normalization + validation"]
-    TR["Indic-Translate<br/>BODHAN_TRANSLATE_KEY"]
-    TTS["Indic-Speak<br/>BODHAN_SPEAK_KEY"]
-    FIT["Timing Fit<br/>speedfit-no-overlap | stretch | raw-overlap"]
-    QA["Level-1 Audio Check<br/>+ selective ASR QA"]
-    MIX["Audio Mix<br/>silence source speech<br/>keep non-speech bed"]
-    MUX["FFmpeg Mux<br/>MP4 + SRT + JSON"]
-    R["report.json + api_accounting"]
-
-    LLM[("OpenAI-compatible LLM<br/>English-only decisions")]
-
-    V --> F --> VAD --> CH --> STT --> RAW --> SEG --> REWRITE --> CLEAN --> GLOSS --> LANG
-    VAD --> SPK --> GLOSS
-    LANG --> GUARD --> TR --> TTS --> FIT --> QA --> MIX --> MUX --> R
-    LLM -. "format / glossary / voice" .-> REWRITE
-    LLM -. .-> GLOSS
-```
 
 | Stage | What it does |
 | --- | --- |
