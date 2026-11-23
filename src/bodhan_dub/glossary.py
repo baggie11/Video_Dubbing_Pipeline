@@ -21,6 +21,7 @@ PROPER_NOUN = re.compile(r"\b(?:[A-Z][a-z]{2,}\s+){0,2}[A-Z][a-z]{2,}\b")
 class Glossary:
     terms: list[str] = field(default_factory=list)
     hints: dict[str, str] = field(default_factory=dict)
+    user_terms: list[str] = field(default_factory=list)
 
     def relevant_terms(self, text: str) -> list[str]:
         lower = text.lower()
@@ -74,6 +75,7 @@ def build_glossary(
         if text and text.lower() not in {t.lower() for t in cleaned}:
             cleaned.append(text)
     hints = {str(k): str(v) for k, v in (user.get("preserve") or user.get("hints") or {}).items()}
-    glossary = Glossary(terms=cleaned[:80], hints=hints)
+    user_terms = [str(term).strip() for term in user.get("terms", []) if str(term).strip()]
+    glossary = Glossary(terms=cleaned[:80], hints=hints, user_terms=user_terms)
     logger.info("glossary built", extra={"stage": "glossary", "terms": len(glossary.terms), "llm": llm.enabled})
     return glossary
