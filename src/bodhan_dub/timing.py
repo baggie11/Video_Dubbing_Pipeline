@@ -33,12 +33,19 @@ def plan_fit(actual_s: float, target_s: float) -> FitPlan:
     return FitPlan("pad", None, f"speech {ratio:.2f}x target; pad with silence")
 
 
-def apply_fit(audio: np.ndarray, sr: int, target_s: float, plan: FitPlan) -> tuple[np.ndarray, float]:
+def apply_fit(
+    audio: np.ndarray,
+    sr: int,
+    target_s: float,
+    plan: FitPlan,
+    *,
+    backend: str = "librosa",
+) -> tuple[np.ndarray, float]:
     target_samples = int(round(target_s * sr))
     if plan.action == "empty" or len(audio) == 0:
         return np.zeros(target_samples, dtype=np.float32), 0.0
     speed = plan.speed if plan.action == "stretch" else 1.0
-    result = time_stretch(audio, sr, speed) if speed else audio
+    result = time_stretch(audio, sr, speed, backend=backend) if speed else audio
     if len(result) < target_samples:
         result = np.pad(result, (0, target_samples - len(result)))
     else:

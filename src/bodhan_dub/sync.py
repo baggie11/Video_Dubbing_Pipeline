@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 
-from .media import run
+from .media import read_wav, run, write_wav
 
 
 @dataclass(frozen=True)
@@ -130,6 +130,65 @@ def measure_segment_sync(
         "offsets_ms": [round(value, 2) for value in offsets],
         "per_segment": per_segment,
     }
+
+
+def correct_placement_sync(
+    paired: list[tuple[dict[str, Any], Any]],
+    offsets: dict[str, float],
+    work_dir: Path,
+    *,
+    threshold_ms: float = 250.0,
+    max_shift_s: float = 1.0,
+    min_gap_s: float = 0.05,
+) -> int:
+    """Shift and trim over-early/late dubbed clips to match source onsets.
+
+    `paired` contains (segment record, placement) in timeline order. A negative
+    measured offset means the dub leads the source, so the placement moves later
+    by the same amount. Clips are trimmed so a corrected start cannot overlap the
+    following segment. Mutates records and placements; returns the fix count.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    changed = 0
+    for index, (record, placement) in enumerate(paired):
+        offset = offsets.get(str(record.get("id")))
+        if offset is None or abs(offset) <= threshold_ms:
+            continue
+        shift = max(-max_shift_s, min(max_shift_s, -float(offset) / 1000.0))
+        start = float(placement.start)
+        end = float(placement.end)
+        new_start = round(start + shift, 3)
+        if index > 0:
+            previous = paired[index - 1][0]
+            previous_end = max(
+                float(previous.get("end", paired[index - 1][1].end)),
+                float(previous.get("start", 0.0)) + float(previous.get("placed_s") or 0.0),
+            )
+            new_start = max(new_start, round(previous_end + min_gap_s, 3))
+        if index + 1 < len(paired):
+            next_start = float(paired[index + 1][0].get("start", paired[index + 1][1].start))
+            new_end = min(end, round(next_start - min_gap_s, 3))
+        else:
+            new_end = end
+        if new_end - new_start < 0.2:
+            continue
+        audio, sr = read_wav(placement.wav_path)
+        target_samples = max(1, int(round((new_end - new_start) * sr)))
+        if len(audio) > target_samples:
+            audio = audio[:target_samples]
+        elif len(audio) < target_samples:
+            audio = np.pad(audio, (0, target_samples - len(audio)))
+        corrected_path = work_dir / f"{record.get('id', 'segment')}_sync.wav"
+        write_wav(corrected_path, audio, sr)
+        placement.start = new_start
+        placement.end = new_end
+        placement.wav_path = corrected_path
+        record["start"] = new_start
+        record["end"] = new_end
+        record["placed_s"] = round(len(audio) / sr, 3)
+        record["sync_corrected_ms"] = round(shift * 1000.0, 1)
+        changed += 1
+    return changed
 
 
 def retime_segments_to_onsets(segments: list[Any], audio: np.ndarray, sr: int) -> int:

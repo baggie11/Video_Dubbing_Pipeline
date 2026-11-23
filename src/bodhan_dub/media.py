@@ -92,10 +92,38 @@ def trim_silence(audio: np.ndarray, top_db: float = 25.0) -> tuple[np.ndarray, t
     return librosa.effects.trim(audio, top_db=float(top_db))
 
 
-def time_stretch(audio: np.ndarray, sr: int, speed: float) -> np.ndarray:
-    """Change playback rate without changing pitch. speed>1 speeds up."""
+def time_stretch(
+    audio: np.ndarray,
+    sr: int,
+    speed: float,
+    *,
+    backend: str = "librosa",
+) -> np.ndarray:
+    """Change playback rate without changing pitch. speed>1 speeds up.
+
+    FFmpeg's atempo is preferred because it sounds less phasey/hollow than the
+    librosa phase vocoder for the modest 1.0-1.20x ratios used here. Falls back
+    to librosa when ffmpeg is unavailable or fails.
+    """
     if abs(speed - 1.0) < 1e-3 or len(audio) == 0:
         return audio
+    if backend == "ffmpeg":
+        import tempfile
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="bodhan_stretch_") as tmp:
+                source = Path(tmp) / "in.wav"
+                target = Path(tmp) / "out.wav"
+                sf.write(str(source), np.asarray(audio, dtype=np.float32), int(sr))
+                run([
+                    "ffmpeg", "-y", "-v", "error", "-i", str(source),
+                    "-af", f"atempo={float(speed):.6f}",
+                    "-ar", str(int(sr)), "-ac", "1", "-c:a", "pcm_s16le", str(target),
+                ])
+                stretched, _ = sf.read(str(target), dtype="float32")
+                return np.asarray(stretched, dtype=np.float32)
+        except Exception:
+            pass
     import librosa
 
     return librosa.effects.time_stretch(audio, rate=float(speed)).astype(np.float32)
@@ -119,6 +147,29 @@ def loudness_normalize(source: Path, out: Path, *, target: float = -16.0) -> Pat
             params = ""
     run(["ffmpeg", "-y", "-v", "error", "-i", str(source), "-af", f"{base}{params}", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(out)])
     return out
+
+
+def measure_loudness(path: Path) -> float | None:
+    """Measure the integrated loudness of a media file with FFmpeg ebur128.
+
+    Returns LUFS, or None when the stream has no audio or FFmpeg cannot parse
+    it. Kept separate from normalization so the report records the *measured*
+    output instead of merely describing the intended target.
+    """
+    result = run([
+        "ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+        "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-",
+    ], check=False)
+    if result.returncode != 0:
+        return None
+    match = re.search(
+        r"Integrated loudness:\s*\n\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS",
+        result.stderr,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return float(match.group(1))
 
 
 def mux_video(video: Path, audio: Path, out: Path, duration: float) -> Path:
