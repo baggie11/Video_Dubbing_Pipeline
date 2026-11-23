@@ -5,8 +5,9 @@ deterministic. Indic-Transcribe has no diarization or word timestamps, so VAD
 boundaries are the source of timing; see README for the rationale.
 
 ``pitch_score`` and ``cluster_speakers`` are retained only for backwards
-compatibility. The pipeline uses ``speaker.py`` embeddings instead; the legacy
-functions are not called anywhere in the dubbing flow.
+compatibility. The pipeline uses the explicit F0 estimator in ``speaker.py``
+instead; these legacy spectral-centroid/ZCR helpers are not called in the
+dubbing flow.
 """
 
 from __future__ import annotations
@@ -15,7 +16,17 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .config import MIN_SILENCE_S, MIN_SPEECH_S
+from .config import (
+    MIN_SILENCE_S,
+    MIN_SPEECH_S,
+    VAD_CLICK_CREST_DB,
+    VAD_CLICK_MAX_S,
+    VAD_MAX_FLATNESS,
+    VAD_MIN_CONTRAST_DB,
+    VAD_NOISE_PERCENTILE,
+    VAD_PEAK_PERCENTILE,
+    VAD_STATIONARY_STD_DB,
+)
 
 
 @dataclass(frozen=True)
@@ -31,30 +42,57 @@ class SpeechInterval:
         return {"start": round(self.start, 3), "end": round(self.end, 3)}
 
 
+def _spectral_flatness(frames: np.ndarray) -> np.ndarray:
+    """Wiener flatness per frame: ~1 for broadband noise, lower for tonal speech."""
+    if frames.size == 0:
+        return np.zeros(0)
+    window = np.hanning(frames.shape[1])
+    spectrum = np.abs(np.fft.rfft(frames * window, axis=1)) ** 2 + 1e-10
+    return np.exp(np.mean(np.log(spectrum), axis=1)) / np.mean(spectrum, axis=1)
+
+
 def detect_speech(
     audio: np.ndarray,
     sr: int,
     *,
     frame_ms: int = 20,
     pad_s: float = 0.10,
+    noise_percentile: float = VAD_NOISE_PERCENTILE,
+    peak_percentile: float = VAD_PEAK_PERCENTILE,
+    min_contrast_db: float = VAD_MIN_CONTRAST_DB,
+    stationary_std_db: float = VAD_STATIONARY_STD_DB,
+    click_max_s: float = VAD_CLICK_MAX_S,
+    click_crest_db: float = VAD_CLICK_CREST_DB,
+    max_flatness: float = VAD_MAX_FLATNESS,
 ) -> list[SpeechInterval]:
+    """Detect speech without promoting a steady background bed to foreground.
+
+    Energy hysteresis finds candidates; a second pass rejects candidates that
+    look like a stationary noise/music bed or a broadband click. This is
+    deliberately conservative: an ambiguous clip is skipped rather than sent to
+    Indic-Transcribe, where it could produce hallucinated narration.
+    """
     if len(audio) == 0:
         return []
     frame = max(1, int(sr * frame_ms / 1000))
     count = len(audio) // frame
     if count == 0:
-        return [SpeechInterval(0.0, len(audio) / sr)]
-    frames = audio[: count * frame].reshape(count, frame)
+        return []
+    frames = audio[: count * frame].reshape(count, frame).astype(np.float64, copy=False)
     rms = np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-8
-    db = 20 * np.log10(rms)
-    db = np.convolve(db, np.ones(5) / 5, mode="same")
+    db_raw = 20 * np.log10(rms)
+    db = np.convolve(db_raw, np.ones(5) / 5, mode="same")
+    flatness = _spectral_flatness(frames)
 
-    noise = float(np.percentile(db, 20))
-    peak = float(np.percentile(db, 95))
-    hi = max(noise + 8.0, peak - 28.0)
-    lo = noise + max(4.0, (peak - noise) * 0.15)
-    if peak - noise < 6.0:  # nearly silent or uniformly loud: keep everything
-        return [SpeechInterval(0.0, len(audio) / sr)]
+    noise = float(np.percentile(db, noise_percentile))
+    peak = float(np.percentile(db, peak_percentile))
+    dynamic = peak - noise
+    if dynamic < min_contrast_db:
+        return []  # near-silence or a uniformly loud bed: no reliable foreground
+
+    hi = noise + max(min_contrast_db, 0.5 * dynamic)
+    lo = noise + max(min_contrast_db * 0.5, 0.25 * dynamic)
+    lo = min(lo, hi - 1.0)
 
     intervals: list[SpeechInterval] = []
     active = False
@@ -78,10 +116,40 @@ def detect_speech(
     if active and count - start_frame >= min_speech_frames:
         intervals.append(SpeechInterval(start_frame * frame / sr, count * frame / sr))
 
+    def looks_like_speech(interval: SpeechInterval) -> bool:
+        first = max(0, int(round(interval.start * sr / frame)))
+        last = min(count, int(round(interval.end * sr / frame)))
+        if last <= first or interval.duration < MIN_SPEECH_S:
+            return False
+        # Use unsmoothed dB for evidence: smoothing hides the flatness of a
+        # pure-tone click at the region edges.
+        segment_db = db_raw[first:last]
+        segment_flatness = flatness[first:last]
+        std = float(np.std(segment_db))
+        median_db = float(np.median(segment_db))
+        crest = float(np.percentile(segment_db, 95) - median_db)
+        # Short, level transients (clicks, leading music hits) are not words.
+        if interval.duration <= click_max_s and (
+            std <= stationary_std_db or crest >= click_crest_db
+        ):
+            return False
+        # A long, steady region close to the floor is the background bed itself.
+        if median_db <= noise + 1.5 * min_contrast_db and std <= stationary_std_db:
+            return False
+        # Broadband, stationary energy is noise (hiss), not speech.
+        if float(np.median(segment_flatness)) > max_flatness and std <= stationary_std_db + 2.0:
+            return False
+        return True
+
     padded: list[SpeechInterval] = []
     for interval in intervals:
-        padded.append(SpeechInterval(max(0.0, interval.start - pad_s), min(len(audio) / sr, interval.end + pad_s)))
-    return merge_close(padded, gap=0.05) or ([SpeechInterval(0.0, len(audio) / sr)] if float(np.mean(rms)) > 1e-4 else [])
+        if not looks_like_speech(interval):
+            continue
+        padded.append(SpeechInterval(
+            max(0.0, interval.start - pad_s),
+            min(len(audio) / sr, interval.end + pad_s),
+        ))
+    return merge_close(padded, gap=0.05)
 
 
 def merge_close(intervals: list[SpeechInterval], *, gap: float = 0.05) -> list[SpeechInterval]:
