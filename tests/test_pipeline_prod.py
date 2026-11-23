@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from bodhan_dub import pipeline, vad
+from bodhan_dub import pipeline
 from bodhan_dub.config import Settings
 from bodhan_dub.speaker import SpeakerDetection
 from conftest import RecordingClients, make_test_video, wav_bytes
@@ -66,9 +66,44 @@ def test_qa_failure_does_not_repeat_translation_or_tts(tmp_path, monkeypatch):
     assert clients.translate_calls == 1
     assert clients.speak_calls == 1
     assert clients.qa_calls == 1
-    record = result["languages"]["hi"]["segments"][0]
+    lang = result["languages"]["hi"]
+    record = lang["segments"][0]
     assert record["qa_status"] == "failed"
     assert record["status"] == "ok_qa_flagged"
+    assert lang["cer_measured_segments"] == 1
+    assert lang["per_segment_cer"]
+    assert result["quality_targets"]["content_fidelity"]["cer_measured_segments"] == 1
+
+
+def test_qa_failure_opt_in_regenerates_without_repeating_translation(tmp_path, monkeypatch):
+    clients = RecordingClients(
+        translation="नमस्ते शिक्षक", back_transcript="Samachar alag shabdon ka",
+    )
+
+    def fake_transcribe(wav_path, language, *, segment_id="", qa=False):
+        if qa:
+            clients.qa_calls += 1
+            return clients.back_transcript if clients.qa_calls == 1 else clients.translation
+        clients.source_calls += 1
+        return clients.source_text
+
+    clients._transcribe = fake_transcribe
+    result = _run(
+        tmp_path, monkeypatch, clients,
+        _settings(tmp_path, qa_mode="full", retry_on_qa_failure=True),
+    )
+    assert result["run"]["status"] == "ok", result["run"]
+    assert clients.translate_calls == 1
+    assert clients.speak_calls == 2
+    assert clients.qa_calls == 2
+
+    record = result["languages"]["hi"]["segments"][0]
+    assert record["qa_status"] == "passed"
+    assert record["status"] == "ok"
+    assert record["qa_attempts"] == 2
+    assert record["retries_by_stage"]["qa"] == 1
+    assert record["retries_by_stage"]["tts"] == 1
+    assert record["translation"] == clients.translation
 
 
 def test_multi_language_shares_source_transcription(tmp_path, monkeypatch):
@@ -146,7 +181,11 @@ def test_default_fit_policy_is_no_overlap_and_records_fit_action(tmp_path, monke
     hi = result["languages"]["hi"]
     assert hi["fit_policy"] == "speedfit-no-overlap"
     assert hi["overlaps"] == 0
-    assert all(record["fit_action"] == "bounded_speed_up" for record in hi["segments"])
+    assert all(
+        record["fit_action"] in {"gentle_speed_up", "bounded_speed_up"}
+        for record in hi["segments"]
+    )
+    assert hi["hollow_risk_segments"] == 0
     assert all(record["status"] == "ok" for record in hi["segments"])
 
 
@@ -165,7 +204,11 @@ def test_speedfit_blocks_clip_over_max_speed(tmp_path, monkeypatch):
     assert "speed_limit_exceeded" in hi["segments"][0]["error"]
     # The over-budget clip is retried with a shorter English source before it is
     # skipped; the already-paid translation is still kept for review/subtitles.
-    assert clients.speak_calls == _settings(tmp_path, max_speed=1.2).max_seg_attempts
+    # Retries stop once further condensation cannot shorten the source, so this
+    # can be fewer than max_seg_attempts.
+    record = hi["segments"][0]
+    assert 2 <= clients.speak_calls <= _settings(tmp_path, max_speed=1.2).max_seg_attempts
+    assert record["english_versions_tried"] == 2
     assert hi["segments"][0]["translation"] == clients.translation
     assert hi["segments"][0]["translation_status"] == "ok"
     assert hi["missing_translations"] == 0
@@ -270,18 +313,24 @@ def test_resume_reuses_completed_translation_and_tts(tmp_path, monkeypatch):
     assert all("translation" in r.get("cached_stages", []) for r in result["languages"]["hi"]["segments"])
 
 
-def test_embedding_speaker_map_drives_segment_voices(tmp_path, monkeypatch):
+def test_pitch_speaker_map_drives_segment_voices(tmp_path, monkeypatch):
     clients = RecordingClients(source_text="First speaker here. Second speaker there.")
     detection = SpeakerDetection(
         speaker_count=2,
         speakers={"speaker_0": {"confidence": 0.9}, "speaker_1": {"confidence": 0.9}},
         assignments=[(0.0, 1.5, 0), (1.5, 3.1, 1)],
         diagnostics={
-            "backend": "test", "embedding_windows": 2,
+            "backend": "pitch", "pitch_windows": 2,
             "cluster_sizes": [1, 1], "confidence": 0.9, "fallback": "",
         },
     )
-    monkeypatch.setattr(pipeline, "identify_speakers", lambda *args, **kwargs: detection)
+    seen = {}
+
+    def capture(*args, **kwargs):
+        seen["backend"] = args[3].speaker_backend if len(args) > 3 else kwargs.get("settings").speaker_backend
+        return detection
+
+    monkeypatch.setattr(pipeline, "identify_speakers", capture)
 
     result = _run(tmp_path, monkeypatch, clients, _settings(tmp_path))
     assert result["run"]["status"] == "ok", result["run"]
@@ -289,17 +338,14 @@ def test_embedding_speaker_map_drives_segment_voices(tmp_path, monkeypatch):
     assert {record["speaker"] for record in records} == {0, 1}
     assert len({record["voice"] for record in records}) == 2
     assert result["speaker_detection"]["speaker_count"] == 2
+    assert seen["backend"] == "pitch"
 
 
-def test_pipeline_does_not_use_legacy_pitch_heuristic(tmp_path, monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("legacy pitch-based speaker heuristic was called")
-
-    monkeypatch.setattr(vad, "pitch_score", forbidden)
-    monkeypatch.setattr(vad, "cluster_speakers", forbidden)
+def test_pipeline_speaker_off_forces_one_voice(tmp_path, monkeypatch):
     result = _run(
         tmp_path, monkeypatch, RecordingClients(),
         _settings(tmp_path, speaker_backend="off"),
     )
     assert result["run"]["status"] == "ok", result["run"]
     assert result["speaker_detection"]["speaker_count"] == 1
+    assert result["speaker_detection"]["fallback"] == "disabled"
