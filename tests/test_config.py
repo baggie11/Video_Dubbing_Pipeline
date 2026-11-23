@@ -41,8 +41,14 @@ def test_invalid_single_speaker_voice_gender_is_rejected(tmp_path):
 def test_fit_policy_defaults_and_validation(tmp_path):
     settings = Settings(input="sample.mp4", langs=["ta"], out=tmp_path / "out")
     assert settings.fit_policy == "speedfit-no-overlap"
-    assert settings.max_speed == 1.35
+    assert settings.max_speed == 1.20
+    assert settings.qa_mode == "full"
     assert settings.translation_overrides is None
+
+    clamped = Settings(
+        input="sample.mp4", langs=["ta"], out=tmp_path / "out", max_speed=1.8,
+    )
+    assert clamped.max_speed == 1.20
 
     with pytest.raises(ValueError, match="fit policy"):
         Settings(

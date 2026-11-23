@@ -26,13 +26,6 @@ dependencies = [
 dev = [
     "pytest==9.1.1",
 ]
-# Speaker grouping is optional: without it the pipeline degrades to one voice.
-# The first run downloads speechbrain/spkrec-ecapa-voxceleb (~100 MB) into the
-# run's .cache/speaker directory.
-speaker = [
-    "speechbrain>=1.0,<2",
-    "torch>=2.0,<3",
-]
 
 [project.scripts]
 bodhan-dub = "bodhan_dub.__main__:main"
