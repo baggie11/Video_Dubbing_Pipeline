@@ -54,7 +54,7 @@ unless noted. "Status" is `active` unless superseded.
 - **Decision:** NumPy energy detector with 20 ms frames, 20th/95th percentile noise/peak estimates, hysteresis, min speech/silence durations and 100 ms padding; optional 2-means pitch proxy from spectral centroid + ZCR.
 - **Alternatives:** Silero-VAD (torch/ONNX download), webrtcvad (wheel availability risk on Windows).
 - **Why:** Deterministic, no model download, works on hidden runs offline.
-- **Trade-off:** Noisier than neural VAD; documented caveat.
+- **Trade-off:** Noisier than neural VAD; D55 adds background rejection without changing this dependency-light core.
 
 ## D09 — Chunks capped at 26 s target / 30 s hard limit
 
@@ -237,7 +237,7 @@ unless noted. "Status" is `active` unless superseded.
 - **Decision:** Translation, speech synthesis, source ASR and QA ASR each have their own retry budget. A failed TTS call retries only TTS with the already cached translation; a failed QA call never repeats translation or TTS by default.
 - **Why:** The old segment loop repeated all successful stages when any later stage failed, inflating cost and obscuring which provider operation actually failed.
 - **Implementation:** `retries.stage_retry()` classifies retryable vs terminal errors, honours `Retry-After`, and emits `ApiEvent` records through `accounting.CostLedger`. Transport retries remain inside the Bodhan clients; logical stage retries are separate and configurable.
-- **Consequence:** `--max-translate-attempts`, `--max-synth-attempts`, `--max-transcribe-attempts`, `--retry-base-delay` and `--retry-max-delay` are independent knobs. `--retry-on-qa-failure` is an opt-in for the old regenerate-on-QA-failure behavior.
+- **Consequence:** `--max-translate-attempts`, `--max-synth-attempts`, `--max-transcribe-attempts`, `--retry-base-delay` and `--retry-max-delay` are independent knobs. `--retry-on-qa-failure` remains opt-in and is now actually wired in D56.
 
 ## D40 — Level-1 audio validation plus selective QA
 
@@ -354,9 +354,71 @@ unless noted. "Status" is `active` unless superseded.
 
 ---
 
+## D55 — Background-noise-aware VAD
+
+- **Decision:** Keep energy hysteresis for candidate detection, but add a second evidence pass using unsmoothed level, stationarity and spectral flatness. Reject stationary music/hiss beds, broadband bursts and short level transients before any ASR call, and remove the old fallback that promoted an entire clip to speech.
+- **Why:** A steady background bed or the leading decaying transient in `sample3.mp4` could cross the old energy thresholds, causing Indic-Transcribe to hallucinate `No`. The assignment explicitly requires non-speech stretches to remain non-speech.
+- **Implementation:** `vad.py` adds `_spectral_flatness()` and `looks_like_speech()`; thresholds (`--vad-*`) live in `config.py`, are validated in `Settings`, are passed from `build_context()`, and are reported under `options.vad`. Test fixtures now use gated tone bursts rather than a continuous sine, and new tests cover steady beds, noise bursts, leading clicks and speech over music.
+- **Consequence:** Ambiguous clips are skipped rather than guessed. Very quiet speech within ~15 dB of the measured floor may be skipped; speech-like music remains a residual limitation. A fresh `sample3.mp4` run is needed before claiming the historical output has changed.
+
+---
+
+## D56 — Opt-in QA regeneration without retranslation
+
+- **Decision:** Wire the previously unused `--retry-on-qa-failure` flag into `process_segment()`. A failed QA can re-render TTS and re-run back-transcription, bounded by `--max-qa-attempts` (default 2). The translation already stored on the segment is reused verbatim.
+- **Why:** Indic-Speak sometimes repeats or omits content. Flagging the failure is safe but leaves a defective clip; regeneration should spend another TTS/QA call without repeating the paid Indic-Translate call.
+- **Implementation:** `render_fresh_audio()` centralizes synthesis/fit so timing retries and QA retries share one path. The QA loop records `qa_attempts`, `retries_by_stage.qa` and `retries_by_stage.tts`, revalidates regenerated audio, and only then overwrites the QA result. Default behavior remains flag-and-continue. New tests prove the default does not retry and the opt-in path calls TTS/QA twice but translation once.
+- **Consequence:** Operators can choose between minimum spend (`qa_mode=full`, flag only) and recovery (`--retry-on-qa-failure`) per job. Every regeneration is bounded and visible in the report.
+
+---
+
+## D57 — Optional paragraph-level translation with a comparison artifact
+
+- **Decision:** Add `--translation-context {segment,paragraph,compare}`. `segment` preserves the original one-call-per-segment behavior. `paragraph` groups adjacent cleaned English segments into one Indic-Translate request using stable `[c001_s01] ... [/c001_s01]` markers and maps the returned text back by ID. `compare` runs both paths, uses paragraph text for the dub, and writes `translation_context_comparison.<lang>.json` for A/B review.
+- **Why:** Indic-Translate exposes no dedicated context field. Sending neighbouring sentences in the same `text` field is the only way to test whether extra paragraph context improves pronouns, degree values and terminology without changing the model or adding an LLM to target-language generation.
+- **Implementation:** `translation_context.py` builds marker-wrapped batches bounded by `--paragraph-max-segments` and `--paragraph-max-chars`, then parses markers tolerantly. Missing, malformed or validation-blocking markers fall back to the existing single-segment Indic-Translate call. Prepared translations are passed into segment workers so no call is repeated, and token counts for a batch are distributed deterministically. Translation overrides and guards still run after the context stage.
+- **Consequence:** `paragraph` costs roughly one call per paragraph instead of one per segment, with per-segment fallback only when needed. `compare` intentionally pays for both paths and reports changed segments, blocking validation notes and QA status side by side; it does not claim a quality improvement without human or downstream QA evidence.
+
+---
+
+## D58 — Optional pre-translation English condensation
+
+- **Decision:** Add `--pre-translation-condense`, `--condense-words-per-second` and `--condense-min-words`. When a segment has more English words than its available duration can comfortably hold, shorten the English **before** Indic-Translate instead of relying only on TTS speed-up or post-TTS condensation.
+- **Why:** A long sentence in a short VAD window otherwise needs a high speed factor. Condensing first keeps synthesized speech natural and gives the translator a shorter, cleaner input.
+- **Implementation:** `precondense_segments()` computes a word budget from the segment window and a conservative 2.6 words/second default. `condense_english()` now validates candidates: for this path every numeric value and glossary term must survive; the LLM may only shorten English. An unsafe LLM reply falls back to clause-wise trimming, and the original text is kept if trimming would lose a protected value. Raw/cleaned transcripts stay unchanged; `segments.<lang>.json` records `pre_translation_condensed` and `source_condensed`.
+- **Consequence:** This stage is opt-in because it can remove non-critical detail. The existing timing retry remains as a second safety net. Paragraph and compare modes use the condensed text in their markers and comparison artifact.
+
+---
+
+## D59 — Gentle fit with measured feedback loop
+
+- **Decision:** Keep `speedfit-no-overlap` as the default fit policy. Add `--gentle-max-speed` (default 1.12) and `--stretch-backend {ffmpeg,librosa}` (default `ffmpeg` atempo). After TTS, compare the measured trimmed clip duration with its slot; if the required stretch exceeds the gentle cap, shorten the English again, retranslate, re-synthesize and re-measure, bounded by `max_seg_attempts`.
+- **Why:** English word-count estimates cannot predict Hindi TTS duration, and the librosa phase vocoder sounds hollow above roughly 1.1×. Measuring the actual synth clip and retrying from translation avoids both a poor-sounding stretch and a wasteful full-pipeline restart. ASR, VAD, segmentation and speaker assignment are source-video properties and must not be repeated.
+- **Implementation:** `render_fresh_audio()` now records `tts_duration_s`, `fit_target_s`, `hollow_risk` and `english_versions_tried`. The retry updates `source_for_translation` so successive attempts condense the current text, not the original. Protected terms exclude common sentence starters, filler words and stopwords while preserving numbers, acronyms, technical terms, explicit user glossary entries, and semantic words such as `YES`/`NO`/`NOT`. Language reports include `fit_actions`, `hollow_risk_segments`, `gentle_max_speed` and `stretch_backend`.
+- **Consequence:** Most clips use `gentle_speed_up` and stay near 1.0×; only genuinely over-budget clips consume an extra translation/TTS attempt, and the hard 1.35× cap still causes a skipped segment with a preserved translation.
+
+---
+
+## D60 — Pitch-only speaker grouping
+
+- **Decision:** Remove embedding-based speaker diarization. Replace the optional SpeechBrain ECAPA path in `speaker.py` with a YIN-style fundamental-frequency estimator over short VAD speech windows, conservative log-pitch clustering and the existing one-speaker fallback. `--speaker-backend` now accepts `pitch` (default) or `off`; model/device/cache flags and the optional `speaker` extra are removed.
+- **Why:** The requested design is pitch-only. It also removes a ~100 MB model download, a torch/SpeechBrain optional dependency and a source of non-determinism from the dubbing run. Pitch is a heuristic grouping cue, not identity verification, and never infers gender.
+- **Implementation:** Each 2.5 s window is analysed in 40 ms frames. Frames below `--speaker-min-rms` or without a normalized autocorrelation peak of at least `--speaker-min-autocorrelation` are discarded; at least `--speaker-min-voiced-fraction` of frames must be voiced. The median F0 is clustered in log2 space, splitting only when a gap passes `--speaker-min-pitch-gap-semitones`, `--speaker-max-pitch-spread-ratio`, observation-count and speech-duration checks. Confidence uses the gap relative to the minimum; a weak split falls back to `speaker_0`. Diagnostics now record `pitch_hz`, `pitch_windows`, `pitch_gap_semitones` and `within_spread_semitones` instead of embedding similarities.
+- **Consequence:** Speaker detection needs no model download and cannot fail because of a missing optional dependency. Tests synthesize tones at different F0 values instead of injecting embeddings. Overlapping speech, tonal music, falsetto and atypical ranges remain limitations and can still trigger the one-voice fallback.
+
+---
+
+## D61 — Quality-target enforcement and measured evidence
+
+- **Decision:** Enforce the assignment's 0.85×–1.20× speed range in `Settings` and in `quality_targets.speed_change`, make full Indic-Transcribe back-transcription the default so per-segment CER is measured, add a post-mix sync-correction loop, and measure final loudness from the muxed MP4 with FFmpeg `ebur128`.
+- **Why:** The earlier report used a 1.35× fit cap, a 0.0 CER placeholder when QA was off, sync outliers up to 680 ms, and a loudness note rather than a measurement. Each of those is an explicit evaluation target and must be evidence-backed.
+- **Implementation:** `max_speed` defaults to 1.20 and is clamped to `STRETCH_MAX`; `speed_violations` compares against `STRETCH_MIN`/`STRETCH_MAX`. `qa_mode` defaults to `full`, and language payloads plus `quality_targets.content_fidelity` now carry `cer_measured_segments` and `per_segment_cer`. After the first mix, `correct_placement_sync()` shifts and trims clips outside a 250 ms internal margin, rebuilds the MP4, and re-measures (at most two passes). `measure_loudness()` stores `observed_integrated_lufs` and `passed` in `quality_targets.loudness`. The offline remixer applies the same correction and loudness measurement.
+- **Consequence:** Sync, speed, coverage, CER, length, loudness and runtime are recorded from the final artifacts. `--qa-mode selective`/`off` remain explicit cost overrides, and the measured feedback loops never repeat ASR, VAD or speaker detection.
+
+---
+
 ## Open items
 
-- Add a leading-chunk guard for short non-speech transients that Indic-Transcribe turns into hallucinated words such as `No` (observed in `sample3.mp4`; `sample.mp4` is unaffected).
 - Full coverage rerun for hi/bn still needs additional Bodhan credit; lower `--max-workers` to 2–3 to avoid Groq 429s.
 - Native-speaker review of back-transcription CER still valuable (Indic-Transcribe's own CER is ~18%).
 - Optional stretch goals not implemented: Indic-OCR on-screen text, demucs-style vocal separation.
