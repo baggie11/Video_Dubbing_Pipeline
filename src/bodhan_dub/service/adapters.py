@@ -1,8 +1,9 @@
 """Cloud-agnostic boundaries used by the service layer.
 
 Implementations must be replaceable without changing API or worker code. The
-Cloudflare adapter talks to a Worker HTTP shim; local adapters are for tests
-and development only.
+direct R2 adapter uses Cloudflare's S3-compatible API; the Cloudflare shim
+adapter remains a reference implementation. Local adapters are for tests and
+development only.
 """
 
 from __future__ import annotations

@@ -257,9 +257,10 @@ See [`docs/adr/0009-cloudflare-reference-deployment.md`](docs/adr/0009-cloudflar
 and [`docs/adr/0015-cloudflare-shim-implementation.md`](docs/adr/0015-cloudflare-shim-implementation.md).
 
 For a single host, [`deploy/small`](deploy/small) runs FastAPI, `worker-cpu` and
-`worker-api` with RabbitMQ, Postgres and Cloudflare R2 through the same shim. It
-needs no AWS/S3 account and no Kubernetes; see
-[`docs/adr/0016-small-deployment-rabbitmq-postgres-r2.md`](docs/adr/0016-small-deployment-rabbitmq-postgres-r2.md).
+`worker-api` with RabbitMQ, Postgres and Cloudflare R2 through its
+S3-compatible API (no Worker). It needs no AWS/S3 account and no Kubernetes;
+see [`docs/adr/0016-small-deployment-rabbitmq-postgres-r2.md`](docs/adr/0016-small-deployment-rabbitmq-postgres-r2.md)
+and [`docs/adr/0017-direct-r2-object-store.md`](docs/adr/0017-direct-r2-object-store.md).
 Report files now carry `output_version: 2`; see [`docs/OUTPUT_MIGRATION.md`](docs/OUTPUT_MIGRATION.md).
 
 Offline calibration and load checks are available through

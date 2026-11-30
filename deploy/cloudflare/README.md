@@ -7,6 +7,10 @@ contract documented in `src/bodhan_dub/service/cloudflare.py`. It is code only:
 - no credentials or account ids are included;
 - no Python dependency, Python source, or Python test is changed.
 
+The small deployment in `deploy/small` uses direct R2 through the S3-compatible
+API and does **not** require this Worker (ADR-0017). This directory remains the
+reference implementation for the Cloudflare adapter contract.
+
 See `docs/adr/0015-cloudflare-shim-implementation.md` for architecture and the
 deployment boundary. Production deployment is a separate user-driven step.
 

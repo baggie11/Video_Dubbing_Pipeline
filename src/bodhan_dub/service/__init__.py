@@ -36,6 +36,7 @@ from .stages import (
     source_prep_handler,
 )
 from .postgres import PostgresJobStore, PostgresRateLimiter, PostgresTaskClock
+from .r2 import R2ObjectStore, R2StorageError
 from .rabbitmq import RabbitMQJobQueue
 from .models import (
     ALLOWED_TRANSITIONS,
@@ -103,6 +104,8 @@ __all__ = [
     "PostgresRateLimiter",
     "PostgresTaskClock",
     "RabbitMQJobQueue",
+    "R2ObjectStore",
+    "R2StorageError",
     "pipeline_handler",
     "validate_identifier",
     "validate_object_key",

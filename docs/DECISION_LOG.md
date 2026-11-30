@@ -157,9 +157,25 @@ nothing here depends on a particular video, subject or demo language.
 
 - **Decision:** ship a single-host Compose stack (`deploy/small`) with FastAPI,
   CPU/API workers, RabbitMQ for tasks, Postgres for job/rate-limit state, and
-  Cloudflare R2 through the existing shim for artifacts. Kubernetes is deferred.
+  Cloudflare R2 for artifacts. Kubernetes is deferred. The original shim-based
+  object path is superseded by D20.
 - **Why:** the user wants durable scaling without AWS billing setup or the
-  operational cost of a cluster. R2 is already available via the shim.
+  operational cost of a cluster. R2 is already available as object storage.
 - **Consequence:** two new pinned dependencies (`pika`, `psycopg[binary]`) are
   justified in ADR-0016 and imported lazily; unit tests use SQLite and a fake
   broker, never live infrastructure.
+
+## D20 — Small deployment uses direct R2, not a Worker
+
+- **Decision:** replace `CloudflareObjectStore` with `R2ObjectStore` in
+  `deploy/small`, configured by `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
+  `R2_SECRET_ACCESS_KEY` and `R2_BUCKET_NAME`. Keep the typed Worker shim as
+  reference code only.
+- **Why:** the user uses R2 purely as object storage and does not intend to run
+  a Worker. R2's S3-compatible API already provides presigned uploads and
+  downloads behind the unchanged `ObjectStore` interface.
+- **Consequence:** `boto3==1.37.0` is added as a pinned, lazily imported
+  dependency with justification in ADR-0017. `CF_SHIM_URL`/`CF_SHIM_TOKEN` are
+  no longer required by the small deployment. Browser uploads omit the API
+  bearer token on external presigned URLs, and bucket CORS is an operator
+  requirement.

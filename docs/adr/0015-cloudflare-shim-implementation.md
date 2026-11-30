@@ -1,7 +1,7 @@
 # ADR-0015: Cloudflare shim implementation
 
 ## Status
-Accepted — 2026-11-30. Closes the open risk "Cloudflare adapter is a documented Worker-shim contract only; no deployed shim implementation exists" as far as *reference code* is concerned: a concrete Worker implementation now exists in `deploy/cloudflare/`.
+Accepted — 2026-11-30. Closes the open risk "Cloudflare adapter is a documented Worker-shim contract only; no deployed shim implementation exists" as far as *reference code* is concerned: a concrete Worker implementation now exists in `deploy/cloudflare/`. The small deployment uses direct R2 instead (ADR-0017); this shim remains reference code.
 
 ## Context
 `src/bodhan_dub/service/cloudflare.py` documents an HTTP shim consumed by `CloudflareObjectStore`, `CloudflareJobStore`, `CloudflareQueue`, and `CloudflareSecrets`. ADR-0009 selected Cloudflare as the reference deployment platform, but only the Python side of the boundary existed. Without a Worker reference, the contract could drift silently and could not be exercised with `wrangler dev`. No Python code or dependencies may change for this work (ADR-0010).

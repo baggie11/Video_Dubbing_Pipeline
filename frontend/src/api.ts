@@ -80,7 +80,11 @@ export async function signUpload(
 
 export async function uploadFile(signed: SignedUrl, file: File, token: string): Promise<void> {
   const headers = new Headers(signed.headers);
-  headers.set("Authorization", `Bearer ${token}`);
+  // Local signed URLs point back at the API, which requires the bearer token.
+  // External presigned URLs (direct R2) must not carry a second auth mechanism.
+  if (signed.url.startsWith("local://upload/")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
   const response = await fetch(browserUrl(signed), {
     method: signed.method || "PUT",
     headers,

@@ -4,7 +4,7 @@ This wires the durable adapters selected for ``deploy/small``:
 
 - RabbitMQ for runnable tasks, retries and DLQ
 - Postgres for job records, events, idempotency and rate limits
-- Cloudflare R2 through the existing Worker shim for artifacts
+- Cloudflare R2 through its S3-compatible API for artifacts (no Worker)
 
 The pipeline code is unchanged. The default CLI and local ``--web`` path keep
 using local adapters.
@@ -28,10 +28,10 @@ from fastapi.staticfiles import StaticFiles
 from .adapters import AuthContext
 from .api import ServiceDeps, create_app
 from .auth import OidcIntrospectionProvider
-from .cloudflare import CloudflareObjectStore
 from .config import ServiceConfig, log_event
 from .local import DevAuthProvider
 from .postgres import PostgresJobStore, PostgresRateLimiter, PostgresTaskClock
+from .r2 import R2ObjectStore
 from .rabbitmq import RabbitMQJobQueue
 from .worker import Worker
 
@@ -90,8 +90,14 @@ def build_service_deps(config: ServiceConfig | None = None) -> ServiceDeps:
         raise RuntimeError("POSTGRES_DSN is required for the small deployment")
     if not rabbitmq_url:
         raise RuntimeError("RABBITMQ_URL is required for the small deployment")
-    if not config.cf_shim_url:
-        raise RuntimeError("CF_SHIM_URL is required for R2 object storage")
+    for name, value in (
+        ("R2_ACCOUNT_ID", config.r2_account_id),
+        ("R2_ACCESS_KEY_ID", config.r2_access_key_id),
+        ("R2_SECRET_ACCESS_KEY", config.r2_secret_access_key),
+        ("R2_BUCKET_NAME", config.r2_bucket_name),
+    ):
+        if not value:
+            raise RuntimeError(f"{name} is required for direct R2 object storage")
 
     if config.oidc_introspection_url:
         auth: Any = OidcIntrospectionProvider(config)
@@ -108,7 +114,14 @@ def build_service_deps(config: ServiceConfig | None = None) -> ServiceDeps:
     queue = RabbitMQJobQueue(
         rabbitmq_url, max_attempts=config.worker_max_attempts, enqueue_clock=clock
     )
-    objects = CloudflareObjectStore(config.cf_shim_url, config.cf_shim_token)
+    objects = R2ObjectStore(
+        r2_account_id=config.r2_account_id,
+        r2_access_key_id=config.r2_access_key_id,
+        r2_secret_access_key=config.r2_secret_access_key,
+        r2_bucket_name=config.r2_bucket_name,
+        r2_region=config.r2_region,
+        r2_endpoint_url=config.r2_endpoint_url,
+    )
     limiter = PostgresRateLimiter(
         dsn,
         capacity=int(os.environ.get("RATE_LIMIT_CAPACITY", "30")),

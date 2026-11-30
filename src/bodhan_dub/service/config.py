@@ -17,7 +17,7 @@ __all__ = ["ServiceConfig", "log_event"]
 _SENSITIVE_KEYS = frozenset({
     "api_key", "api_keys", "authorization", "cf_shim_token", "token",
     "secret", "secrets", "password", "headers", "payload", "body",
-    "oidc_client_secret",
+    "oidc_client_secret", "r2_access_key_id", "r2_secret_access_key",
 })
 
 
@@ -46,6 +46,12 @@ class ServiceConfig:
     Secret-bearing fields are excluded from ``repr`` and from ``redacted()``.
     """
 
+    r2_account_id: str = ""
+    r2_access_key_id: str = field(default="", repr=False)
+    r2_secret_access_key: str = field(default="", repr=False)
+    r2_bucket_name: str = ""
+    r2_region: str = "auto"
+    r2_endpoint_url: str = ""
     cf_shim_url: str = ""
     cf_shim_token: str = field(default="", repr=False)
     oidc_introspection_url: str = ""
@@ -83,6 +89,7 @@ class ServiceConfig:
     def __post_init__(self) -> None:
         self.temp_root = Path(self.temp_root).expanduser().resolve()
         self.temp_root.mkdir(parents=True, exist_ok=True)
+        self.r2_region = str(self.r2_region or "auto")
         self.max_queue_depth = max(1, int(self.max_queue_depth))
         self.per_user_concurrency = max(1, int(self.per_user_concurrency))
         self.daily_quota = max(1, int(self.daily_quota))
@@ -118,6 +125,12 @@ class ServiceConfig:
         raw_scopes = os.environ.get("OIDC_SCOPES_REQUIRED", "")
         required_scopes = tuple(scope.strip() for scope in raw_scopes.split(",") if scope.strip())
         return cls(
+            r2_account_id=os.environ.get("R2_ACCOUNT_ID", ""),
+            r2_access_key_id=os.environ.get("R2_ACCESS_KEY_ID", ""),
+            r2_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", ""),
+            r2_bucket_name=os.environ.get("R2_BUCKET_NAME", ""),
+            r2_region=os.environ.get("R2_REGION", "auto"),
+            r2_endpoint_url=os.environ.get("R2_ENDPOINT_URL", ""),
             cf_shim_url=os.environ.get("CF_SHIM_URL", ""),
             cf_shim_token=os.environ.get("CF_SHIM_TOKEN", ""),
             oidc_introspection_url=os.environ.get("OIDC_INTROSPECTION_URL", ""),
