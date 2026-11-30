@@ -152,3 +152,14 @@ nothing here depends on a particular video, subject or demo language.
   concrete reference they can review and deploy.
 - **Consequence:** no live Cloudflare resource, account ID or secret is created
   by this repository; production deployment remains user-driven.
+
+## D19 — Small deployment uses RabbitMQ, Postgres and R2
+
+- **Decision:** ship a single-host Compose stack (`deploy/small`) with FastAPI,
+  CPU/API workers, RabbitMQ for tasks, Postgres for job/rate-limit state, and
+  Cloudflare R2 through the existing shim for artifacts. Kubernetes is deferred.
+- **Why:** the user wants durable scaling without AWS billing setup or the
+  operational cost of a cluster. R2 is already available via the shim.
+- **Consequence:** two new pinned dependencies (`pika`, `psycopg[binary]`) are
+  justified in ADR-0016 and imported lazily; unit tests use SQLite and a fake
+  broker, never live infrastructure.
