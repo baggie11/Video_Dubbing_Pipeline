@@ -141,4 +141,5 @@ class ServiceConfig:
             / "bodhan_dub_service",
             temp_max_bytes=int(os.environ.get("TEMP_MAX_BYTES", str(2 * 1024**3))),
             worker_max_attempts=int(os.environ.get("WORKER_MAX_ATTEMPTS", "3")),
+            shutdown_deadline_s=float(os.environ.get("SHUTDOWN_DEADLINE_S", "30")),
         )

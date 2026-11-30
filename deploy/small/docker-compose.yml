@@ -1,0 +1,116 @@
+name: bodhan-dub-small
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bodhan}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bodhan}
+      POSTGRES_DB: ${POSTGRES_DB:-bodhan}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bodhan} -d ${POSTGRES_DB:-bodhan}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-bodhan}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-bodhan}
+    volumes:
+      - rabbitdata:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/small/Dockerfile
+    image: bodhan-dub:small
+    restart: unless-stopped
+    command: ["api", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - ../../.env
+    environment:
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-bodhan}:${POSTGRES_PASSWORD:-bodhan}@postgres:5432/${POSTGRES_DB:-bodhan}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-bodhan}:${RABBITMQ_PASSWORD:-bodhan}@rabbitmq:5672/
+      TEMP_ROOT: /work/tmp
+      SHUTDOWN_DEADLINE_S: "300"
+    ports:
+      - "${API_PORT:-8000}:8000"
+    volumes:
+      - work:/work
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    stop_grace_period: 2m
+
+  worker-cpu:
+    build:
+      context: ../..
+      dockerfile: deploy/small/Dockerfile
+    image: bodhan-dub:small
+    restart: unless-stopped
+    command: ["worker", "--profile", "cpu"]
+    env_file:
+      - ../../.env
+    environment:
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-bodhan}:${POSTGRES_PASSWORD:-bodhan}@postgres:5432/${POSTGRES_DB:-bodhan}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-bodhan}:${RABBITMQ_PASSWORD:-bodhan}@rabbitmq:5672/
+      TEMP_ROOT: /work/tmp
+      SHUTDOWN_DEADLINE_S: "300"
+    volumes:
+      - work:/work
+    shm_size: 512m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    stop_grace_period: 6m
+
+  worker-api:
+    build:
+      context: ../..
+      dockerfile: deploy/small/Dockerfile
+    image: bodhan-dub:small
+    restart: unless-stopped
+    command: ["worker", "--profile", "api"]
+    env_file:
+      - ../../.env
+    environment:
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-bodhan}:${POSTGRES_PASSWORD:-bodhan}@postgres:5432/${POSTGRES_DB:-bodhan}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-bodhan}:${RABBITMQ_PASSWORD:-bodhan}@rabbitmq:5672/
+      TEMP_ROOT: /work/tmp
+      SHUTDOWN_DEADLINE_S: "300"
+    volumes:
+      - work:/work
+    shm_size: 512m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    stop_grace_period: 6m
+
+volumes:
+  pgdata:
+  rabbitdata:
+  work:

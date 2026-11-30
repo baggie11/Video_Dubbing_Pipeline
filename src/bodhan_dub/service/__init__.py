@@ -35,6 +35,8 @@ from .stages import (
     source_asr_handler,
     source_prep_handler,
 )
+from .postgres import PostgresJobStore, PostgresRateLimiter, PostgresTaskClock
+from .rabbitmq import RabbitMQJobQueue
 from .models import (
     ALLOWED_TRANSITIONS,
     InvalidTransitionError,
@@ -97,6 +99,10 @@ __all__ = [
     "can_transition",
     "create_app",
     "log_event",
+    "PostgresJobStore",
+    "PostgresRateLimiter",
+    "PostgresTaskClock",
+    "RabbitMQJobQueue",
     "pipeline_handler",
     "validate_identifier",
     "validate_object_key",
