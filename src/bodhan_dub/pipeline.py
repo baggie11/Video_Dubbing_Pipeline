@@ -26,7 +26,7 @@ from .segment import (
     TranslationValidationError,
 )
 from .source import load_source, ordered_transcript_text
-from .speaker import identify_speakers
+from .speaker import identify_speakers_from_file as identify_speakers
 from .media import srt_timestamp, write_srt
 from .state import JobState
 

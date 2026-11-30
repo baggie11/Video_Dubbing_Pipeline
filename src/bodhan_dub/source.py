@@ -15,21 +15,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from .accounting import SOURCE_ASR
 from .clients import Clients, digest
 from .config import Settings
 from .glossary import Glossary, build_glossary
-from .media import extract_audio_48k, extract_wav, probe, read_wav, slice_wav
+from .media import (
+    extract_audio_48k, extract_wav, probe, read_wav, slice_wav, wav_info,
+)
 from .report import Report
 from .retries import stage_retry
 from .rewrite import rewrite_segments
 from .segmentation import Chunk, SegmentationConfig, Transcript, build_chunks, build_segments
-from .speaker import SpeakerDetection, identify_speakers
-from .sync import retime_segments_to_onsets
+from .speaker import SpeakerDetection, identify_speakers_from_file
+from .sync import retime_segments_to_onsets_from_file
 from .translation import load_job_overrides
-from .vad import SpeechInterval, detect_speech
+from .vad import SpeechInterval, detect_speech_file
 from .voices import load_voice_overrides
 
 
@@ -38,8 +38,9 @@ class SourceData:
     meta: dict[str, Any]
     work_key: str
     wav16: Path
-    audio: np.ndarray
-    sr: int
+    audio_sr: int
+    audio_frames: int
+    audio_duration_s: float
     intervals: list[SpeechInterval]
     chunks: list[Chunk]
     transcript: Transcript
@@ -56,6 +57,57 @@ class SourceData:
 def ordered_transcript_text(chunks: list[Chunk], texts: dict[str, str]) -> str:
     """Join ASR results in chunk order, not concurrent completion order."""
     return " ".join(texts.get(chunk.id, "") for chunk in chunks)
+
+
+def _distributed_indices(count: int, limit: int) -> list[int]:
+    if count <= 0:
+        return []
+    if count <= limit:
+        return list(range(count))
+    if limit <= 1:
+        return [0]
+    return sorted({int(round(index * (count - 1) / (limit - 1))) for index in range(limit)})
+
+
+def distributed_transcript_excerpt(
+    chunks: list[Chunk],
+    texts: dict[str, str],
+    *,
+    max_pieces: int = 48,
+    max_chars: int = 12000,
+) -> str:
+    """Sample ASR text across the full timeline for glossary/style context."""
+    pieces = [str(texts.get(chunk.id, "")).strip() for chunk in chunks]
+    pieces = [piece for piece in pieces if piece]
+    result: list[str] = []
+    used = 0
+    for index in _distributed_indices(len(pieces), max_pieces):
+        piece = pieces[index]
+        if used and used + len(piece) + 1 > max_chars:
+            break
+        result.append(piece)
+        used += len(piece) + (1 if result else 0)
+    return " ".join(result)
+
+
+def distributed_segment_excerpt(
+    segments: list[Any],
+    *,
+    limit: int = 20,
+    max_chars: int = 3000,
+) -> str:
+    """Sample segment text across the timeline for style/voice selection."""
+    pieces = [str(getattr(segment, "text", "")).strip() for segment in segments]
+    pieces = [piece for piece in pieces if piece]
+    result: list[str] = []
+    used = 0
+    for index in _distributed_indices(len(pieces), limit):
+        piece = pieces[index]
+        if used and used + len(piece) + 1 > max_chars:
+            break
+        result.append(piece)
+        used += len(piece) + (1 if result else 0)
+    return " ".join(result)
 
 
 def _retry_settings(settings: Settings) -> dict[str, Any]:
@@ -79,9 +131,9 @@ def load_source(
     work_key = digest({"input": str(settings.input), "size": settings.input.stat().st_size})
     wav16 = settings.work_dir / f"{work_key}_16k.wav"
     extract_wav(settings.input, wav16)
-    audio, sr = read_wav(wav16)
-    intervals = detect_speech(
-        audio, sr,
+    sr, audio_frames, audio_duration_s = wav_info(wav16)
+    intervals = detect_speech_file(
+        wav16, sr,
         noise_percentile=settings.vad_noise_percentile,
         peak_percentile=settings.vad_peak_percentile,
         min_contrast_db=settings.vad_min_contrast_db,
@@ -92,7 +144,7 @@ def load_source(
     )
     logger.info("speech detected", extra={
         "stage": "vad", "intervals": len(intervals),
-        "audio_s": round(len(audio) / sr, 2),
+        "audio_s": round(audio_duration_s, 2), "streamed": True,
     })
     chunks = build_chunks(intervals)
     logger.info("chunks built", extra={
@@ -131,8 +183,12 @@ def load_source(
                 })
                 texts[chunk_id] = ""
 
-    detector = speaker_detector or identify_speakers
-    speakers = detector(audio, sr, intervals, settings, logger=logger)
+    detector = speaker_detector or identify_speakers_from_file
+    if getattr(detector, "supports_file", False):
+        speakers = detector(wav16, sr, intervals, settings, logger=logger)
+    else:
+        audio, audio_sr = read_wav(wav16)
+        speakers = detector(audio, audio_sr, intervals, settings, logger=logger)
     speaker_count = speakers.speaker_count
     report.set_speakers(speakers.to_dict())
 
@@ -170,8 +226,8 @@ def load_source(
             for segment_id, result in rewrite.results.items()
         },
     }
-    retime_segments_to_onsets(raw_transcript.segments, audio, sr)
-    retimed = retime_segments_to_onsets(transcript.segments, audio, sr)
+    retime_segments_to_onsets_from_file(raw_transcript.segments, wav16, sr)
+    retimed = retime_segments_to_onsets_from_file(transcript.segments, wav16, sr)
     if retimed:
         logger.info("segment starts snapped to speech onsets", extra={
             "stage": "segment", "retimed": retimed,
@@ -195,7 +251,7 @@ def load_source(
     })
 
     glossary = build_glossary(
-        ordered_transcript_text(chunks, texts),
+        distributed_transcript_excerpt(chunks, texts),
         settings.glossary, clients.llm, logger,
     )
     original_audio = extract_audio_48k(
@@ -205,8 +261,9 @@ def load_source(
         meta=meta,
         work_key=work_key,
         wav16=wav16,
-        audio=audio,
-        sr=sr,
+        audio_sr=sr,
+        audio_frames=audio_frames,
+        audio_duration_s=audio_duration_s,
         intervals=intervals,
         chunks=chunks,
         transcript=transcript,

@@ -379,6 +379,20 @@ class LocalQueue:
             current.updated_at = current.available_at
             _atomic_write(path, _encode(current.to_dict()))
 
+    def delay(self, task: Task, *, delay_s: float = 0.2) -> None:
+        """Keep a task queued but postpone its next receive attempt."""
+        with self._lock:
+            path = self._task_path(task)
+            current = self._load(path)
+            if current is None:
+                return
+            now = time.time()
+            current.status = TaskStatus.QUEUED
+            current.lease_until = 0.0
+            current.available_at = now + max(0.0, float(delay_s))
+            current.updated_at = now
+            _atomic_write(path, _encode(current.to_dict()))
+
     def to_dlq(self, task: Task, *, error: str | None = None) -> None:
         with self._lock:
             path = self._task_path(task)

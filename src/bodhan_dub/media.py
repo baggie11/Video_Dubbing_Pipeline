@@ -70,6 +70,42 @@ def read_wav(path: Path, *, target_sr: int | None = None) -> tuple[np.ndarray, i
     return np.asarray(audio, dtype=np.float32), sr
 
 
+def wav_info(path: Path) -> tuple[int, int, float]:
+    """Return ``(sample_rate, frames, duration)`` without loading samples."""
+    info = sf.info(str(path))
+    return int(info.samplerate), int(info.frames), float(info.duration)
+
+
+def read_wav_window(
+    path: Path,
+    start_s: float,
+    end_s: float | None = None,
+    *,
+    target_sr: int | None = None,
+) -> tuple[np.ndarray, int]:
+    """Read only ``[start_s, end_s)`` from a WAV file.
+
+    SoundFile seeks directly to the requested frame range, so memory stays
+    bounded for long inputs.
+    """
+    sr, frames, _ = wav_info(path)
+    first = max(0, int(float(start_s) * sr))
+    last = int(float(end_s) * sr) if end_s is not None else frames
+    last = min(frames, max(first, last))
+    if last <= first:
+        return np.zeros(0, dtype=np.float32), sr
+    audio, read_sr = sf.read(
+        str(path), start=first, frames=last - first,
+        dtype="float32", always_2d=False,
+    )
+    if np.asarray(audio).ndim > 1:
+        audio = np.asarray(audio).mean(axis=1)
+    if target_sr and read_sr != target_sr:
+        audio = resample(np.asarray(audio, dtype=np.float32), read_sr, target_sr)
+        read_sr = int(target_sr)
+    return np.asarray(audio, dtype=np.float32), read_sr
+
+
 def write_wav(path: Path, audio: np.ndarray, sr: int) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(path), np.asarray(audio, dtype=np.float32), sr, subtype="PCM_16")
@@ -85,9 +121,8 @@ def resample(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
 
 
 def slice_wav(source: Path, out: Path, start: float, end: float) -> Path:
-    audio, sr = read_wav(source)
-    a, b = int(max(0.0, start) * sr), min(len(audio), int(end * sr))
-    return write_wav(out, audio[a:b], sr)
+    audio, sr = read_wav_window(source, start, end)
+    return write_wav(out, audio, sr)
 
 
 def trim_silence(audio: np.ndarray, top_db: float = 25.0) -> tuple[np.ndarray, tuple[int, int]]:

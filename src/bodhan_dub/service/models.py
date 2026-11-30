@@ -47,6 +47,7 @@ class TaskKind(str, Enum):
     TTS = "tts"
     MUX = "mux"
     FINALIZE = "finalize"
+    LANGUAGE = "language"
     PIPELINE = "pipeline"
 
 
@@ -165,6 +166,7 @@ class Task:
     profile: str = "cpu"
     status: TaskStatus = TaskStatus.QUEUED
     attempts: int = 0
+    depends_on: list[str] = field(default_factory=list)
     payload: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     result: dict[str, Any] = field(default_factory=dict)
@@ -185,6 +187,7 @@ class Task:
         values = {key: value for key, value in data.items() if key in allowed}
         values["kind"] = _coerce_enum(data.get("kind"), TaskKind, TaskKind.PIPELINE)
         values["status"] = _coerce_enum(data.get("status"), TaskStatus, TaskStatus.QUEUED)
+        values["depends_on"] = [str(item) for item in values.get("depends_on") or []]
         values["payload"] = dict(values.get("payload") or {})
         values["result"] = dict(values.get("result") or {})
         values["attempts"] = int(values.get("attempts") or 0)

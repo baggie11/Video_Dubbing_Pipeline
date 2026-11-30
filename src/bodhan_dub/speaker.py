@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
+import soundfile as sf
 
 from .config import Settings
+from .media import read_wav_window
 
 DEFAULT_SAMPLE_RATE = 16_000
 PITCH_FMIN_HZ = 70.0
@@ -155,23 +158,20 @@ def estimate_pitch(audio: np.ndarray, sr: int, settings: Settings) -> float | No
     return float(np.median(pitches))
 
 
-def build_speaker_windows(
-    audio: np.ndarray,
-    sr: int,
+def _speaker_candidates(
     intervals: Sequence[Any],
+    duration_s: float,
     settings: Settings,
-) -> list[SpeechWindow]:
-    """Create overlapping pitch-analysis windows from VAD speech intervals."""
-    target_sr = max(1, int(settings.speaker_sample_rate))
-    resampled = resample_mono(audio, sr, target_sr)
-    window_s = max(settings.speaker_min_window_s, float(settings.speaker_window_s))
+) -> list[tuple[float, float]]:
+    """Choose bounded, timeline-distributed analysis windows from VAD intervals."""
+    window_s = max(float(settings.speaker_min_window_s), float(settings.speaker_window_s))
     overlap = min(max(0.0, float(settings.speaker_window_overlap_s)), window_s * 0.9)
     step = max(0.1, window_s - overlap)
 
     candidates: list[tuple[float, float]] = []
     for interval in intervals:
         start = max(0.0, float(interval.start))
-        end = min(len(resampled) / target_sr, float(interval.end))
+        end = min(duration_s, float(interval.end))
         if end - start <= 0:
             continue
         if end - start <= window_s:
@@ -191,7 +191,19 @@ def build_speaker_windows(
             int(round(value)) for value in np.linspace(0, len(candidates) - 1, limit)
         })
         candidates = [candidates[index] for index in picked]
+    return candidates
 
+
+def build_speaker_windows(
+    audio: np.ndarray,
+    sr: int,
+    intervals: Sequence[Any],
+    settings: Settings,
+) -> list[SpeechWindow]:
+    """Create overlapping pitch-analysis windows from VAD speech intervals."""
+    target_sr = max(1, int(settings.speaker_sample_rate))
+    resampled = resample_mono(audio, sr, target_sr)
+    candidates = _speaker_candidates(intervals, len(resampled) / target_sr, settings)
     windows: list[SpeechWindow] = []
     for start, end in candidates:
         pitch = None
@@ -200,6 +212,28 @@ def build_speaker_windows(
             last = int(round(end * target_sr))
             if last > first:
                 pitch = estimate_pitch(resampled[first:last], target_sr, settings)
+        windows.append(SpeechWindow(start, end, pitch))
+    return windows
+
+
+def build_speaker_windows_from_file(
+    path: Path,
+    sr: int,
+    intervals: Sequence[Any],
+    settings: Settings,
+) -> list[SpeechWindow]:
+    """Same windows as :func:`build_speaker_windows`, but reads only each window."""
+    target_sr = max(1, int(settings.speaker_sample_rate))
+    duration_s = float(sf.info(str(path)).duration)
+    candidates = _speaker_candidates(intervals, duration_s, settings)
+    windows: list[SpeechWindow] = []
+    for start, end in candidates:
+        pitch = None
+        if end - start >= settings.speaker_min_window_s:
+            audio, read_sr = read_wav_window(path, start, end)
+            values = resample_mono(audio, read_sr, target_sr)
+            if len(values) > 0:
+                pitch = estimate_pitch(values, target_sr, settings)
         windows.append(SpeechWindow(start, end, pitch))
     return windows
 
@@ -343,17 +377,14 @@ def _fallback_result(
     )
 
 
-def identify_speakers(
-    audio: np.ndarray,
-    sr: int,
-    intervals: Sequence[Any],
+def _identify_from_windows(
+    windows: Sequence[SpeechWindow],
     settings: Settings,
     *,
     logger: logging.Logger | None = None,
 ) -> SpeakerDetection:
-    """Group VAD speech windows by pitch, never raising on failure."""
+    """Group prebuilt speech windows by pitch, never raising on failure."""
     try:
-        windows = build_speaker_windows(audio, sr, intervals, settings)
         if not windows:
             return _fallback_result("insufficient_audio", windows, settings)
         if settings.speaker_backend == "off" or int(settings.speaker_max_speakers) <= 1:
@@ -453,7 +484,36 @@ def identify_speakers(
             })
         return _fallback_result(
             f"pitch_error:{type(exc).__name__}",
-            locals().get("windows", []),
+            windows,
             settings,
             confidence=0.0,
         )
+
+
+def identify_speakers(
+    audio: np.ndarray,
+    sr: int,
+    intervals: Sequence[Any],
+    settings: Settings,
+    *,
+    logger: logging.Logger | None = None,
+) -> SpeakerDetection:
+    """In-memory compatibility entry point for pitch speaker grouping."""
+    windows = build_speaker_windows(audio, sr, intervals, settings)
+    return _identify_from_windows(windows, settings, logger=logger)
+
+
+def identify_speakers_from_file(
+    path: Path,
+    sr: int,
+    intervals: Sequence[Any],
+    settings: Settings,
+    *,
+    logger: logging.Logger | None = None,
+) -> SpeakerDetection:
+    """Bounded-memory entry point used by the long-video source path."""
+    windows = build_speaker_windows_from_file(path, sr, intervals, settings)
+    return _identify_from_windows(windows, settings, logger=logger)
+
+
+identify_speakers_from_file.supports_file = True

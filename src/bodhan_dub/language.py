@@ -16,11 +16,11 @@ from .media import measure_loudness, mux_video, read_wav, write_srt
 from .qa import qa_plan
 from .report import cost_breakdown
 from .segment import SegmentProcessor
-from .source import SourceData
+from .source import SourceData, distributed_segment_excerpt
 from .state import JobState
 from .sync import (
     correct_placement_sync,
-    measure_segment_sync,
+    measure_segment_sync_from_file,
     measure_stream_alignment,
 )
 from .translation import TranslationPlan, WindowTranslator
@@ -34,9 +34,7 @@ def _voice_plans(
     clients: Clients,
     logger: logging.Logger,
 ) -> dict[int, Any]:
-    excerpt = " ".join(
-        str(segment.text) for segment in source.transcript.segments[:20]
-    )
+    excerpt = distributed_segment_excerpt(source.transcript.segments, limit=20)
     style = choose_style(excerpt, settings.style, clients.llm, logger)
     speakers = sorted({segment.speaker for segment in source.transcript.segments})
     plans = {
@@ -235,8 +233,8 @@ def run_language(
         )
         try:
             dubbed_audio, dubbed_sr = read_wav(work / "speech_only.wav", target_sr=16000)
-            sync = measure_segment_sync(
-                source.audio, source.sr, dubbed_audio, dubbed_sr, records,
+            sync = measure_segment_sync_from_file(
+                source.wav16, source.audio_sr, dubbed_audio, dubbed_sr, records,
             )
             alignment = measure_stream_alignment(video_out).to_dict()
         except Exception as exc:  # pragma: no cover - diagnostic only

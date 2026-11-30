@@ -12,6 +12,7 @@ from .adapters import (
     validate_identifier,
 )
 from .api import ServiceDeps, create_app
+from .auth import OidcIntrospectionProvider
 from .cloudflare import (
     CloudflareJobStore,
     CloudflareObjectStore,
@@ -26,6 +27,13 @@ from .local import (
     LocalJobStore,
     LocalObjectStore,
     LocalQueue,
+)
+from .stages import (
+    build_stage_tasks,
+    finalize_handler,
+    language_handler,
+    source_asr_handler,
+    source_prep_handler,
 )
 from .models import (
     ALLOWED_TRANSITIONS,
@@ -51,6 +59,7 @@ __all__ = [
     "ALLOWED_TRANSITIONS",
     "AuthContext",
     "AuthProvider",
+    "build_stage_tasks",
     "CancelledError",
     "CloudflareJobStore",
     "CloudflareObjectStore",
@@ -61,6 +70,8 @@ __all__ = [
     "HandlerContext",
     "InMemoryRateLimiter",
     "InvalidObjectKeyError",
+    "finalize_handler",
+    "language_handler",
     "InvalidTransitionError",
     "Job",
     "JobEvent",
@@ -70,11 +81,14 @@ __all__ = [
     "LocalJobStore",
     "LocalObjectStore",
     "LocalQueue",
+    "OidcIntrospectionProvider",
     "ObjectStore",
     "QueueStats",
     "RateLimiter",
     "ServiceConfig",
     "ServiceDeps",
+    "source_asr_handler",
+    "source_prep_handler",
     "Task",
     "TaskKind",
     "TaskStatus",

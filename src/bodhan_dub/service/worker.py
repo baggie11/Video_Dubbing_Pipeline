@@ -32,6 +32,12 @@ from .models import (
     TaskKind,
     can_transition,
 )
+from .stages import (
+    finalize_handler,
+    language_handler,
+    source_asr_handler,
+    source_prep_handler,
+)
 
 __all__ = ["HandlerContext", "Worker", "pipeline_handler"]
 
@@ -94,6 +100,10 @@ class Worker:
         )
         self.handlers: dict[str, Handler] = {}
         self.register(TaskKind.PIPELINE, pipeline_handler)
+        self.register(TaskKind.SOURCE_PREP, source_prep_handler)
+        self.register(TaskKind.SOURCE_ASR, source_asr_handler)
+        self.register(TaskKind.LANGUAGE, language_handler)
+        self.register(TaskKind.FINALIZE, finalize_handler)
         for key, handler in (handlers or {}).items():
             self.register(key, handler)
         self._stop = threading.Event()
@@ -158,6 +168,21 @@ class Worker:
         ):
             raise CancelledError(job_id)
 
+    @staticmethod
+    def _dependencies_ready(task: Task, job: Job) -> bool:
+        """Return whether every prerequisite task has completed successfully."""
+        completed = set(job.metadata.get("completed_tasks") or [])
+        return all(str(dep) in completed for dep in (task.payload.get("depends_on") or []))
+
+    def _defer(self, task: Task, job: Job) -> None:
+        """Postpone a task whose prerequisites have not completed yet."""
+        delay = getattr(self.queue, "delay", None)
+        if callable(delay):
+            delay(task, delay_s=0.2)
+        else:
+            self.queue.nack(task, error="stage dependencies not ready")
+        self._log("task_deferred", task, job, depends_on=task.payload.get("depends_on") or [])
+
     def _log(self, event: str, task: Task, job: Job | None = None, **extra: Any) -> None:
         log_event(
             _logger,
@@ -190,6 +215,10 @@ class Worker:
         if job.status in TERMINAL_STATUSES:
             self._log("task_already_terminal", task, job)
             self.queue.ack(task)
+            return
+
+        if not self._dependencies_ready(task, job):
+            self._defer(task, job)
             return
 
         if job.status in {JobStatus.QUEUED, JobStatus.PARTIAL}:
@@ -252,7 +281,7 @@ class Worker:
         artifacts = result.get("artifacts") or {}
         metadata = result.get("metadata") or {}
         job.artifacts.update(dict(artifacts))
-        job.metadata.update(dict(metadata))
+        _merge_metadata(job.metadata, dict(metadata))
         degraded = ctx.job.metadata.get("degraded")
         if degraded:
             existing = job.metadata.setdefault("degraded", [])
@@ -270,6 +299,11 @@ class Worker:
             target = JobStatus(str(raw_status.value))
         else:
             target = JobStatus(str(raw_status))
+        if target in {JobStatus.SUCCEEDED, JobStatus.WARNED, JobStatus.PARTIAL}:
+            completed = set(job.metadata.get("completed_tasks") or [])
+            completed.add(task.id)
+            job.metadata["completed_tasks"] = sorted(completed)
+        self.store.update(job)
         self.store.transition(job.id, target, stage=stage, progress=progress)
         self.store.append_event(JobEvent(
             job_id=job.id, type="succeeded", message=target.value, stage=stage,
@@ -434,3 +468,13 @@ def _degraded_reasons(settings: dict[str, Any]) -> list[str]:
     if use_llm is False or str(use_llm).lower() in {"false", "0", "no"}:
         reasons.append("use_llm=off")
     return reasons
+
+
+def _merge_metadata(target: dict[str, Any], incoming: dict[str, Any]) -> None:
+    """Merge stage metadata without clobbering sibling stage results."""
+    for key, value in incoming.items():
+        current = target.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            _merge_metadata(current, value)
+        else:
+            target[key] = value
