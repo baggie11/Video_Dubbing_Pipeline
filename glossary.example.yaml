@@ -1,10 +1,10 @@
 # Terms that must stay consistent across every language.
 terms:
-  - Pythagoras
-  - theorem
+  - API
+  - HTTP
+  - GPU
   - 3.14
-  - GPS
 
 # Optional language-specific hints; values are metadata for translators, not generated target text.
 preserve:
-  GPS: Global Positioning System
+  GPU: Graphics Processing Unit

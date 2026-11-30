@@ -1,35 +1,39 @@
 import numpy as np
 
-from bodhan_dub.timing import apply_fit, plan_fit
+from bodhan_dub.timing import fit_clip
 
 
-def test_plan_fit_overflow_uses_stretch_within_budget():
-    plan = plan_fit(10.0, 9.0)
-    assert plan.action == "stretch"
-    assert abs(plan.speed - 10 / 9) < 1e-6
+def _tone(seconds: float = 1.0, sr: int = 24000) -> np.ndarray:
+    t = np.arange(int(seconds * sr)) / sr
+    return (0.2 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
 
 
-def test_plan_fit_large_overflow_condenses():
-    plan = plan_fit(10.0, 7.0)
-    assert plan.action == "condense"
-    assert plan.speed is None
+def test_fit_clip_pads_short_audio_to_target_length():
+    result = fit_clip(_tone(), 24000, 10.0)
+    assert result.action == "pad"
+    assert result.speed == 1.0
+    assert len(result.audio) == 10 * 24000
 
 
-def test_plan_fit_short_audio_pads():
-    assert plan_fit(4.0, 10.0).action == "pad"
-    assert plan_fit(9.2, 10.0).action == "stretch"
+def test_fit_clip_speeds_up_within_budget():
+    result = fit_clip(_tone(), 24000, 0.9)
+    assert result.action == "speed_up"
+    assert 1.0 < result.speed <= 1.12
+    assert len(result.audio) == int(round(0.9 * 24000))
+    assert result.needs_condense is False
 
 
-def test_apply_fit_produces_exact_target_length():
-    audio = np.ones(24000, dtype=np.float32)
-    plan = plan_fit(1.0, 0.8)
-    fitted, speed = apply_fit(audio, 24000, 0.8, plan)
-    assert len(fitted) == int(0.8 * 24000)
-    assert 0.85 <= speed <= 1.2
+def test_fit_clip_marks_overflow_for_condensation():
+    result = fit_clip(_tone(), 24000, 0.7, max_speed=1.2)
+    assert result.needs_condense is True
+    assert result.speed > 1.2
 
 
-def test_apply_fit_pad_keeps_speed_at_one():
-    audio = np.ones(24000, dtype=np.float32)
-    fitted, speed = apply_fit(audio, 24000, 10.0, plan_fit(1.0, 10.0))
-    assert len(fitted) == 240000
-    assert speed == 1.0
+def test_fit_clip_can_reconstruct_a_recorded_fit():
+    result = fit_clip(
+        _tone(), 24000, 0.9,
+        speed_override=1.1, action_override="speed_up",
+    )
+    assert result.speed == 1.1
+    assert result.action == "speed_up"
+    assert len(result.audio) == int(round(0.9 * 24000))

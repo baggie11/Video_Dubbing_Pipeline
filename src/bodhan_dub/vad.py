@@ -1,13 +1,9 @@
-"""Voice-activity detection (plus legacy speaker helpers).
+"""Voice-activity detection.
 
 Energy-based VAD with hysteresis keeps this recipe dependency-light and fully
 deterministic. Indic-Transcribe has no diarization or word timestamps, so VAD
-boundaries are the source of timing; see README for the rationale.
-
-``pitch_score`` and ``cluster_speakers`` are retained only for backwards
-compatibility. The pipeline uses the explicit F0 estimator in ``speaker.py``
-instead; these legacy spectral-centroid/ZCR helpers are not called in the
-dubbing flow.
+boundaries are the source of timing; see README for the rationale. Speaker
+grouping uses the explicit F0 estimator in ``speaker.py``.
 """
 
 from __future__ import annotations
@@ -164,48 +160,4 @@ def merge_close(intervals: list[SpeechInterval], *, gap: float = 0.05) -> list[S
     return result
 
 
-def pitch_score(audio: np.ndarray, sr: int) -> float:
-    """Coarse voiced/pitch proxy: spectral centroid + zero-crossing rate."""
-    if len(audio) < 512:
-        return 0.0
-    window = np.hanning(len(audio))
-    spectrum = np.abs(np.fft.rfft(audio * window))
-    freqs = np.fft.rfftfreq(len(audio), 1 / sr)
-    centroid = float(np.sum(spectrum * freqs) / (np.sum(spectrum) + 1e-8))
-    zcr = float(np.mean(np.abs(np.diff(np.signbit(audio)))))
-    return np.log1p(centroid) + 4.0 * zcr
 
-
-def cluster_speakers(scores: list[float]) -> list[int]:
-    """Two-way split of segments by pitch proxy; deterministic k-means."""
-    if len(scores) < 2:
-        return [0] * len(scores)
-    values = np.asarray(scores, dtype=float)
-    low, high = float(values.min()), float(values.max())
-    if high - low < 0.15:
-        return [0] * len(scores)
-    centers = np.array([low + (high - low) * 0.33, low + (high - low) * 0.66])
-    labels = np.zeros(len(values), dtype=int)
-    for _ in range(12):
-        new_labels = np.argmin(np.abs(values[:, None] - centers[None, :]), axis=1)
-        if np.array_equal(new_labels, labels):
-            break
-        labels = new_labels
-        for k in (0, 1):
-            points = values[labels == k]
-            if len(points):
-                centers[k] = float(points.mean())
-    if min(int(np.sum(labels == 0)), int(np.sum(labels == 1))) < max(1, len(values) // 10):
-        return [0] * len(scores)
-    # A 2-way k-means always produces two clusters, even for a single speaker
-    # with natural pitch variation. Only accept the split when the gap between
-    # cluster centres is clearly larger than the spread inside each cluster.
-    separation = abs(float(centers[1] - centers[0]))
-    spreads = []
-    for cluster in (0, 1):
-        points = values[labels == cluster]
-        spreads.append(float(points.max() - points.min()) if len(points) > 1 else 0.0)
-    if separation < max(0.35, 1.5 * max(spreads)):
-        return [0] * len(scores)
-    # Label 1 = higher pitch = conventionally female voice.
-    return [int(label) for label in labels]

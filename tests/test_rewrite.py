@@ -107,28 +107,6 @@ def test_rewrite_accepts_sentence_formatting_and_keeps_timing_fields():
     assert (segments[0].start, segments[0].end) == before
 
 
-def test_rewrite_accepts_missing_and_between_degree_values():
-    segments = [Segment("c001_s03", "an obtuse angle is between ninety one eighty degrees")]
-    llm = RewriteLLM(lambda user: user.replace(
-        "ninety one eighty", "ninety and one eighty"
-    ).replace("an obtuse", "An obtuse"))
-
-    outcome = rewrite_segments(segments, llm, Logger())
-    assert outcome.texts["c001_s03"] == "An obtuse angle is between ninety and one eighty degrees"
-    assert outcome.results["c001_s03"].reason == "accepted"
-    assert outcome.results["c001_s03"].changed
-
-
-def test_degree_fix_applied_even_when_llm_misses_it():
-    segments = [Segment("c001_s03", "An obtuse angle is between ninety one eighty degrees.")]
-    llm = RewriteLLM(lambda user: user)
-
-    outcome = rewrite_segments(segments, llm, Logger())
-    assert outcome.texts["c001_s03"] == "An obtuse angle is between ninety and one eighty degrees."
-    assert outcome.results["c001_s03"].reason == "degree_connector_fixed"
-    assert outcome.results["c001_s03"].changed
-
-
 def test_rewrite_rejects_and_inserted_outside_number_pair():
     segments = [Segment("c001_s01", "lines and angles")]
     llm = RewriteLLM(lambda user: user.replace("lines and angles", "lines and the angles"))

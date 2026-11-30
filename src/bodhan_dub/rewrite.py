@@ -1,7 +1,7 @@
 """Batched LLM rewriting of English segments with their timings preserved.
 
 Segmentation already produces correctly timed segments from VAD windows. This
-stage only improves the *text* inside each segment: it asks the LLM to turn the
+stage only improves the text inside each segment: it asks the LLM to turn the
 ASR run-on into properly punctuated, capitalised sentences. Markers wrap each
 segment id so many segments can share one LLM call while every rewrite maps
 back to the exact segment (and therefore its original start/end timestamps).
@@ -13,8 +13,10 @@ import logging
 import re
 from dataclasses import dataclass
 
-from .cleanup import CHARS_PER_TOKEN, MARKER_OVERHEAD, canonical_tokens, expected_text
+from .text import canonical_tokens, expected_text
 
+CHARS_PER_TOKEN = 4
+MARKER_OVERHEAD = 32
 MARKER_RE = re.compile(r"\[([A-Za-z0-9_]+)\]\s*(.*?)\s*\[/\1\]", flags=re.DOTALL)
 
 # The local LLM reliably rewrites small batches; large ones produce empty or
@@ -22,36 +24,6 @@ MARKER_RE = re.compile(r"\[([A-Za-z0-9_]+)\]\s*(.*?)\s*\[/\1\]", flags=re.DOTALL
 # of calls instead of one call per segment.
 MAX_SEGMENTS_PER_BATCH = 10
 MAX_CHARS_PER_BATCH = 900
-
-# ASR often merges two quoted degree values ("ninety one eighty" for 90 and
-# 180). Restoring the missing "and" is the one extra word the LLM may insert.
-ALLOWED_NUMBER_CONNECTORS = {"and"}
-DEGREE_MERGE_RE = re.compile(
-    r"\b(ninety|eighty|seventy|sixty|fifty|forty|thirty|twenty)\s+one\s+eighty\b",
-    flags=re.IGNORECASE,
-)
-
-
-def fix_merged_degree_values(text: str) -> str:
-    """Deterministically restore 'and' in merged values like 'ninety one eighty'."""
-    return DEGREE_MERGE_RE.sub(lambda match: f"{match.group(1)} and one eighty", text)
-
-
-def validation_tokens(text: str) -> list[str]:
-    """Canonical tokens, ignoring only connectors between two number tokens."""
-    tokens = canonical_tokens(text)
-    kept: list[str] = []
-    for index, token in enumerate(tokens):
-        if (
-            token in ALLOWED_NUMBER_CONNECTORS
-            and 0 < index < len(tokens) - 1
-            and kept
-            and kept[-1].isdigit()
-            and tokens[index + 1].isdigit()
-        ):
-            continue
-        kept.append(token)
-    return kept
 
 SYSTEM_PROMPT = (
     "You rewrite English transcript segments for video dubbing. "
@@ -64,11 +36,6 @@ SYSTEM_PROMPT = (
     "paraphrase, summarise or change any word, fact, name, number, acronym or "
     "technical term. Remove only filler words (um, uh, erm, you know, I mean) "
     "and immediate stutters such as repeated words or broken fragments. "
-    "Special rule for spoken degree values: when ASR merges two values such as "
-    "'ninety one eighty degrees' meaning 90 and 180, restore the missing "
-    "connector: 'ninety and one eighty degrees'. Keep every digit, number word "
-    "and the word 'degrees' unchanged; insert 'and' only between the two "
-    "numbers. Do not insert 'and' anywhere else. "
     "Keep all markers unchanged, complete and in the same order. "
     'Return ONLY JSON: {"text": "[c001_s01] Rewritten text. [/c001_s01]\\n..."} '
     "Output English only."
@@ -142,23 +109,6 @@ def parse_batch(candidate: str, batch: list[str]) -> dict[str, str] | None:
     return {segment_id: body.strip() for segment_id, body in pairs}
 
 
-def _apply_degree_fix(
-    texts: dict[str, str], results: dict[str, RewriteResult],
-) -> None:
-    """Guarantee the degree fix even when the LLM misses it in a batch."""
-    for segment_id, text in list(texts.items()):
-        fixed = fix_merged_degree_values(text)
-        if fixed == text:
-            continue
-        texts[segment_id] = fixed
-        prior = results.get(segment_id)
-        raw_chars = prior.raw_chars if prior else len(text)
-        reason = "degree_connector_fixed"
-        if prior and prior.changed:
-            reason = f"{prior.reason}+degree_connector_fixed"
-        results[segment_id] = RewriteResult(fixed, True, reason, raw_chars, len(fixed))
-
-
 def rewrite_segments(
     segments: list[object],
     llm: object,
@@ -177,8 +127,9 @@ def rewrite_segments(
 
     if not batches or not getattr(llm, "enabled", False):
         for segment_id, raw in texts.items():
-            results[segment_id] = RewriteResult(raw, False, "llm_unavailable", len(raw), len(raw))
-        _apply_degree_fix(texts, results)
+            results[segment_id] = RewriteResult(
+                raw, False, "llm_unavailable", len(raw), len(raw),
+            )
         return RewriteOutcome(dict(texts), results, batches, calls)
 
     def process(batch: list[str]) -> None:
@@ -195,7 +146,9 @@ def rewrite_segments(
         def reject(reason: str) -> None:
             for segment_id in batch:
                 raw = texts.get(segment_id, "")
-                results[segment_id] = RewriteResult(raw, False, reason, len(raw), len(raw))
+                results[segment_id] = RewriteResult(
+                    raw, False, reason, len(raw), len(raw),
+                )
 
         if not candidate and len(batch) > 1:
             logger.warning("empty rewrite batch; retrying smaller halves", extra={
@@ -228,7 +181,7 @@ def rewrite_segments(
             raw = texts.get(segment_id, "")
             rewritten = parsed[segment_id]
             expected = canonical_tokens(expected_text(raw))
-            if not rewritten or validation_tokens(rewritten) != expected:
+            if not rewritten or canonical_tokens(rewritten) != expected:
                 logger.warning("segment rewrite changed content; keeping source text", extra={
                     "stage": "rewrite", "segment_id": segment_id,
                 })
@@ -245,7 +198,6 @@ def rewrite_segments(
 
     for batch in batches:
         process(batch)
-    _apply_degree_fix(texts, results)
 
     logger.info("segment rewrite complete", extra={
         "stage": "rewrite", "segments": len(results),

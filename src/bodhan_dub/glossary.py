@@ -13,26 +13,21 @@ import yaml
 from .clients import LLMClient
 
 ACRONYM = re.compile(r"\b[A-Z][A-Z0-9&/-]{1,}\b")
-NUMBER_UNIT = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|kg|km|cm|m|s|ms|°|radians?|degrees?| rupees?| ohms?)\b", re.I)
+NUMBER_UNIT = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:%|kg|km|cm|m|s|ms|°|radians?|degrees?| rupees?| ohms?)\b",
+    re.I,
+)
 PROPER_NOUN = re.compile(r"\b(?:[A-Z][a-z]{2,}\s+){0,2}[A-Z][a-z]{2,}\b")
 
 
 @dataclass
 class Glossary:
     terms: list[str] = field(default_factory=list)
-    hints: dict[str, str] = field(default_factory=dict)
     user_terms: list[str] = field(default_factory=list)
 
     def relevant_terms(self, text: str) -> list[str]:
-        lower = text.lower()
+        lower = str(text).lower()
         return [term for term in self.terms if term.lower() in lower]
-
-    def english_side(self, text: str) -> str:
-        terms = self.relevant_terms(text)
-        if not terms:
-            return text
-        preserved = ", ".join(sorted((term for term in terms[:12]), key=str.lower))
-        return f"{text}\n[Keep these English terms and numbers unchanged: {preserved}.]"
 
 
 def deterministic_terms(transcript: str) -> list[str]:
@@ -74,8 +69,11 @@ def build_glossary(
         text = str(term).strip()
         if text and text.lower() not in {t.lower() for t in cleaned}:
             cleaned.append(text)
-    hints = {str(k): str(v) for k, v in (user.get("preserve") or user.get("hints") or {}).items()}
-    user_terms = [str(term).strip() for term in user.get("terms", []) if str(term).strip()]
-    glossary = Glossary(terms=cleaned[:80], hints=hints, user_terms=user_terms)
-    logger.info("glossary built", extra={"stage": "glossary", "terms": len(glossary.terms), "llm": llm.enabled})
+    user_terms = [
+        str(term).strip() for term in user.get("terms", []) if str(term).strip()
+    ]
+    glossary = Glossary(terms=cleaned[:80], user_terms=user_terms)
+    logger.info("glossary built", extra={
+        "stage": "glossary", "terms": len(glossary.terms), "llm": llm.enabled,
+    })
     return glossary

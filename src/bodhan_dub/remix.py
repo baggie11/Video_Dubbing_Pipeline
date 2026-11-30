@@ -19,15 +19,22 @@ from typing import Any
 from .audio_mix import Placement, build_audio_track
 from .clients import Cache
 from .logging_utils import setup_logging
-from .media import extract_audio_48k, measure_loudness, mux_video, probe, read_wav, write_wav
-from .pipeline import write_srt
+from .media import (
+    extract_audio_48k,
+    measure_loudness,
+    mux_video,
+    probe,
+    read_wav,
+    write_srt,
+    write_wav,
+)
 from .sync import (
     correct_placement_sync,
     measure_segment_sync,
     measure_stream_alignment,
     retime_segments_to_onsets,
 )
-from .timing import FitPlan, apply_fit
+from .timing import fit_clip
 from .vad import SpeechInterval
 
 
@@ -101,14 +108,16 @@ def remix_outputs(out: Path, langs: list[str] | None = None, *, logger: Any = No
                 synth = work / f"{lang}_{record['id']}_raw.wav"
                 synth.write_bytes(raw)
                 audio, sr = read_wav(synth, target_sr=24000)
-                fit = FitPlan(
-                    action=str(record.get("fit_action") or "pad"),
-                    speed=float(record.get("speed") or 1.0),
-                    reason="reconstructed from cached TTS",
+                target_s = float(record.get("fit_target_s") or 0) or max(
+                    0.2, float(record["end"]) - float(record["start"]),
                 )
-                fitted, _ = apply_fit(audio, sr, max(0.2, float(record["end"]) - float(record["start"])), fit)
+                fitted = fit_clip(
+                    audio, sr, target_s,
+                    speed_override=float(record.get("speed") or 0) or None,
+                    action_override=str(record.get("fit_action") or "pad"),
+                )
                 fit_path = work / f"{lang}_{record['id']}_fit.wav"
-                write_wav(fit_path, fitted, sr)
+                write_wav(fit_path, fitted.audio, sr)
                 placement = Placement(float(record["start"]), float(record["end"]), fit_path)
                 placements.append(placement)
                 paired.append((record, placement))

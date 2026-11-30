@@ -1,4 +1,4 @@
-"""ffmpeg/audio helpers: extraction, slicing, stretching, loudness and muxing."""
+"""Media helpers: probe, WAV I/O, stretching, loudness, muxing and subtitles."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -31,6 +32,10 @@ def probe(path: Path) -> dict:
         "width": int(video.get("width", 0)),
         "height": int(video.get("height", 0)),
         "video_codec": video.get("codec_name", ""),
+        "streams": [
+            {"codec_type": stream.get("codec_type", ""), "codec_name": stream.get("codec_name", "")}
+            for stream in info.get("streams", [])
+        ],
     }
 
 
@@ -184,3 +189,25 @@ def mux_video(video: Path, audio: Path, out: Path, duration: float) -> Path:
 
 def wav_duration(path: Path) -> float:
     return float(sf.info(str(path)).duration)
+
+
+def srt_timestamp(seconds: float) -> str:
+    milliseconds = max(0, int(round(float(seconds) * 1000)))
+    hours, milliseconds = divmod(milliseconds, 3_600_000)
+    minutes, milliseconds = divmod(milliseconds, 60_000)
+    secs, milliseconds = divmod(milliseconds, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{milliseconds:03d}"
+
+
+def write_srt(records: list[dict[str, Any]], path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    blocks: list[str] = []
+    for index, record in enumerate(records, start=1):
+        if not record.get("translation"):
+            continue
+        blocks.append(
+            f"{index}\n{srt_timestamp(record['start'])} --> {srt_timestamp(record['end'])}\n"
+            f"{record['translation']}\n"
+        )
+    path.write_text("\n".join(blocks), encoding="utf-8")
+    return path
