@@ -242,11 +242,23 @@ runs `ffprobe` and rejects files with missing/unexpected streams or out-of-range
 duration. Jobs, tasks and artifacts are durable and idempotent; a killed worker
 is retried from the queue without publishing partial outputs.
 
+By default a job runs through the compatibility one-shot `pipeline` task.
+Set `settings.execution_mode = "stages"` in `POST /api/jobs` to use the
+dependency-aware CPU/API DAG (`source_prep` → `source_asr` → per-language
+`language` → `finalize`). Long inputs use windowed VAD/pitch/onset reads and
+disk-backed bounded mixing, so a three-hour video follows the same quality path
+as a short clip.
+
 Production adapters live behind interfaces in `bodhan_dub.service.adapters`.
 The reference deployment is Cloudflare (Containers, Queues, R2 and Durable
-Objects) through `bodhan_dub.service.cloudflare`; see
-[`docs/adr/0009-cloudflare-reference-deployment.md`](docs/adr/0009-cloudflare-reference-deployment.md).
+Objects) through `bodhan_dub.service.cloudflare`; a typed Worker shim and local
+`wrangler dev` contract checks are under [`deploy/cloudflare`](deploy/cloudflare).
+See [`docs/adr/0009-cloudflare-reference-deployment.md`](docs/adr/0009-cloudflare-reference-deployment.md)
+and [`docs/adr/0015-cloudflare-shim-implementation.md`](docs/adr/0015-cloudflare-shim-implementation.md).
 Report files now carry `output_version: 2`; see [`docs/OUTPUT_MIGRATION.md`](docs/OUTPUT_MIGRATION.md).
+
+Offline calibration and load checks are available through
+`python tools/eval_gates.py --self-test` and `tests/test_load.py`.
 
 ## Tests
 

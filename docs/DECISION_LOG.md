@@ -106,3 +106,49 @@ nothing here depends on a particular video, subject or demo language.
 - **Why:** computed targets that never affect status allow silent quality loss.
 - **Consequence:** opt-in degraded modes are explicit in `degradation` and are
   reflected in gates; they are not counted as a pass.
+
+## D14 — Production authentication and tenant isolation
+
+- **Decision:** use RFC 7662 introspection over the existing `requests`
+  dependency, enforce `jobs:read` / `jobs:write` scopes, hash cached tokens by
+  SHA-256, and scope ids/idempotency keys by tenant and user.
+- **Why:** a public UI cannot rely on a static development key, and one tenant
+  must never be able to read or reuse another tenant's job.
+- **Rejected alternative:** local JWT verification, which would add a
+  cryptography dependency and algorithm-confusion surface.
+
+## D15 — Long videos use bounded, quality-equivalent processing
+
+- **Decision:** windowed VAD/pitch/onset reads, distributed context excerpts and
+  disk-backed bounded audio mixing replace whole-file arrays.
+- **Why:** three-hour inputs must not change code path or quality, and an
+  O(duration) RAM blow-up is a production failure.
+- **Consequence:** quality gates and degradation reporting are unchanged.
+
+## D16 — Optional stage DAG with CPU/API profiles
+
+- **Decision:** `execution_mode = "stages"` creates a dependency-aware task DAG
+  with `source_prep`/`finalize` on the CPU profile and `source_asr`/`language`
+  on the API profile. The one-shot `pipeline` task remains the default.
+- **Why:** peak load should scale provider-bound work independently of local
+  media work without breaking existing clients.
+- **Consequence:** stages persist bounded intermediates; downstream work waits
+  for recorded completion rather than guessing.
+
+## D17 — Offline golden-set and load harnesses
+
+- **Decision:** CER calibration and quality-under-load assertions are
+  deterministic, offline and stdlib-only.
+- **Why:** gate thresholds need evidence without live provider spend, and
+  backpressure/fairness need regression tests under bursty submission.
+- **Consequence:** numeric CER lives in the harness; the runtime report keeps
+  its QA-coverage gate.
+
+## D18 — Cloudflare shim is reference code, not a deployment
+
+- **Decision:** ship a typed Worker implementing the existing Python adapter
+  contract, with placeholder bindings and a deploy guard.
+- **Why:** the adapter boundary stays cloud-agnostic while giving operators a
+  concrete reference they can review and deploy.
+- **Consequence:** no live Cloudflare resource, account ID or secret is created
+  by this repository; production deployment remains user-driven.

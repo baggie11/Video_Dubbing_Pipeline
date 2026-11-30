@@ -1,0 +1,46 @@
+{
+  "name": "bodhan-dub-cloudflare-shim",
+  "version": 1,
+  "authority": "src/bodhan_dub/service/cloudflare.py",
+  "auth": {
+    "type": "bearer",
+    "header": "Authorization",
+    "value": "Bearer <CF_SHIM_TOKEN>",
+    "exceptions": [
+      "GET /objects/{key} with a valid HMAC signature query",
+      "PUT /objects/{key} with a valid HMAC signature query"
+    ],
+    "unauthorizedStatus": 401
+  },
+  "errorEnvelope": {
+    "contentType": "application/json",
+    "shape": { "error": { "code": "string", "message": "string", "status": "integer" } },
+    "note": "Message text never contains request headers, bodies, tokens, or secret values."
+  },
+  "routes": [
+    { "path": "/healthz", "methods": { "GET": [200] } },
+    { "path": "/objects/presign/upload", "methods": { "POST": [200] } },
+    { "path": "/objects/presign/download", "methods": { "POST": [200] } },
+    { "path": "/objects/{key}/head", "methods": { "GET": [200] } },
+    { "path": "/objects/{key}/peek", "methods": { "GET": [200] }, "query": ["n"] },
+    { "path": "/objects/{key}", "methods": { "PUT": [200, 413], "GET": [200], "DELETE": [200] } },
+    { "path": "/jobs", "methods": { "GET": [200], "POST": [201] }, "query": ["cursor", "limit", "tenant_id", "user_id"] },
+    { "path": "/jobs/{id}", "methods": { "GET": [200, 404], "PATCH": [200, 404] } },
+    { "path": "/jobs/{id}/transition", "methods": { "POST": [200, 404, 409] } },
+    { "path": "/jobs/{id}/events", "methods": { "GET": [200], "POST": [201] } },
+    { "path": "/idempotency/claim", "methods": { "POST": [200] } },
+    { "path": "/queue/enqueue", "methods": { "POST": [201] } },
+    { "path": "/queue/receive", "methods": { "POST": [200] } },
+    { "path": "/queue/{id}/ack", "methods": { "POST": [200, 404] } },
+    { "path": "/queue/{id}/nack", "methods": { "POST": [200, 404] } },
+    { "path": "/queue/{id}/to_dlq", "methods": { "POST": [200, 404] } },
+    { "path": "/queue/stats", "methods": { "GET": [200] }, "query": ["profile"] },
+    { "path": "/secrets", "methods": { "GET": [200] } },
+    { "path": "/secrets/{name}", "methods": { "GET": [200, 404], "PUT": [200], "DELETE": [200] } }
+  ],
+  "caveats": [
+    "Cloudflare Queues has no pull/ack/nack verbs; Durable Object state is authoritative for the adapter's queue contract.",
+    "MAX_DURATION_S is validated by the Python service, not by the Worker.",
+    "Production deployment is a separate user-driven step; wrangler.toml contains placeholders only."
+  ]
+}

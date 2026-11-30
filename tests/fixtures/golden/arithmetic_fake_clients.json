@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "arithmetic-fake-clients-v1",
+  "source": {
+    "text": "four plus five equals nine",
+    "normalized_text": "four plus five equals nine",
+    "expected_cer": 0.0
+  },
+  "thresholds": {
+    "warn_above": 0.1,
+    "fail_above": 0.25
+  },
+  "fake_client": {
+    "source_text": "four plus five equals nine",
+    "translation_hi": "नमस्ते शिक्षक",
+    "translation_ta": "நமஸ்தே ஆசிரியர்"
+  },
+  "languages": [
+    {
+      "lang": "hi",
+      "translation": "नमस्ते शिक्षक",
+      "normalized_translation": "नमस त श क षक",
+      "back_transcript": "नमस्ते शिक्षक",
+      "normalized_back_transcript": "नमस त श क षक",
+      "expected_cer": 0.0
+    },
+    {
+      "lang": "ta",
+      "translation": "நமஸ்தே ஆசிரியர்",
+      "normalized_translation": "நமஸ த ஆச ர யர",
+      "back_transcript": "நமஸ்தே ஆசிரியர்",
+      "normalized_back_transcript": "நமஸ த ஆச ர யர",
+      "expected_cer": 0.0
+    }
+  ]
+}
