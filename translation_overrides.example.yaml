@@ -5,7 +5,8 @@
 #   2. the full cleaned English sentence (case/whitespace insensitive).
 #
 # Values are target-language strings written by a human reviewer. The core
-# pipeline ships no built-in target text; this file is only an example.
+# pipeline ships no built-in target text; this file is only an example. Replace
+# the placeholder values below with your own reviewed translations before use.
 #
-# c004_s03: "இங்கே கோணம் AOC நூற்று இருபது டிகிரி."
-# "Here angle AOC is one twenty degrees.": "இங்கே கோணம் AOC நூற்று இருபது டிகிரி."
+# c004_s03: "<reviewed translation for this segment>"
+# "Welcome to today's session.": "<reviewed translation for this sentence>"

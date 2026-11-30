@@ -103,7 +103,7 @@ def assess(reference: str, back_transcript: str, *, max_cer: float = 0.55) -> QA
 def qa_plan(
     segment_ids: Iterable[str],
     *,
-    mode: str = "selective",
+    mode: str = "full",
     sample_rate: float = 0.25,
     sampling: str = "stratified",
     seed: int = 0,

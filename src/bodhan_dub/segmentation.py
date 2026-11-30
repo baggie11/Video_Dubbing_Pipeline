@@ -164,8 +164,8 @@ def split_on_capitals(text: str, *, min_chars: int = 12) -> list[str]:
     """Split an unpunctuated ASR run before likely new sentences.
 
     This is only a fallback for text with no sentence-ending punctuation. A
-    capital followed by a lowercase letter starts a new piece; number phrases
-    such as "ninety one eighty degrees" are never broken apart.
+    capital followed by a lowercase letter starts a new piece; adjacent number
+    words are never broken apart.
     """
     words = text.split()
     if len(words) < 2:
@@ -260,7 +260,7 @@ def split_long_pieces(pieces: list[str], *, max_chars: int, min_chars: int = 12)
                     cut = index
                 cut = max(1, cut)
                 # Prefer a real sentence start over an arbitrary character cut;
-                # this keeps phrases like "ninety one eighty degrees" intact.
+                # this keeps adjacent number words intact.
                 capital_cut = _capital_cut(words, cut, min_chars=min_chars)
                 if capital_cut is not None:
                     cut = capital_cut

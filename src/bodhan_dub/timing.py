@@ -1,4 +1,11 @@
-"""Duration fitting with bounded time-stretch and silence padding."""
+"""Duration fitting with bounded time-stretch and silence padding.
+
+The pipeline keeps every dubbed clip inside its source timing window. Short
+clips are padded; long clips are sped up up to the assignment's 1.20x limit.
+Anything that would need more than the cap is returned with
+``needs_condense=True`` so the caller can shorten the English source and try
+again instead of emitting an over-speed segment.
+"""
 
 from __future__ import annotations
 
@@ -6,41 +13,89 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .config import STRETCH_MAX, STRETCH_MIN
-from .media import time_stretch
+from .media import time_stretch, trim_silence
 
 
 @dataclass(frozen=True)
-class FitPlan:
-    action: str  # "stretch", "pad", "condense" or "empty"
-    speed: float | None
-    reason: str
+class FitResult:
+    audio: np.ndarray
+    speed: float
+    action: str
+    trimmed_s: float
+    target_s: float
+    needs_condense: bool = False
+
+    @property
+    def hollow_risk(self) -> bool:
+        return self.speed > 1.0 and self.action == "bounded_speed_up"
 
     def to_dict(self) -> dict:
-        return {"action": self.action, "speed": self.speed, "reason": self.reason}
+        return {
+            "action": self.action,
+            "speed": round(self.speed, 4),
+            "trimmed_s": round(self.trimmed_s, 3),
+            "target_s": round(self.target_s, 3),
+            "needs_condense": self.needs_condense,
+        }
 
 
-def plan_fit(actual_s: float, target_s: float) -> FitPlan:
-    if actual_s <= 0 or target_s <= 0:
-        return FitPlan("empty", None, "no audio or no target duration")
-    ratio = actual_s / target_s
-    if ratio > 1.0:
-        if ratio <= STRETCH_MAX:
-            return FitPlan("stretch", ratio, f"speech {ratio:.2f}x too long; speed within budget")
-        return FitPlan("condense", None, f"speech {ratio:.2f}x too long; needs English condensation")
-    if ratio >= STRETCH_MIN and (target_s - actual_s) <= 0.4 * target_s:
-        return FitPlan("stretch", ratio, f"speech {ratio:.2f}x target; slowdown within budget")
-    return FitPlan("pad", None, f"speech {ratio:.2f}x target; pad with silence")
+def fit_clip(
+    audio: np.ndarray,
+    sr: int,
+    target_s: float,
+    *,
+    max_speed: float = 1.20,
+    gentle_max_speed: float = 1.12,
+    speed_override: float | None = None,
+    action_override: str | None = None,
+) -> FitResult:
+    """Trim, optionally time-stretch and pad/truncate one clip to *target_s*."""
+    target_s = max(0.2, float(target_s))
+    target_samples = int(round(target_s * max(1, int(sr))))
+    if len(audio) == 0:
+        return FitResult(
+            np.zeros(target_samples, dtype=np.float32), 0.0, "empty", 0.0, target_s,
+        )
 
+    trimmed, _ = trim_silence(np.asarray(audio, dtype=np.float32))
+    trimmed_s = len(trimmed) / max(1, int(sr))
+    if trimmed_s <= 0:
+        return FitResult(
+            np.zeros(target_samples, dtype=np.float32), 0.0, "empty", 0.0, target_s,
+        )
 
-def apply_fit(audio: np.ndarray, sr: int, target_s: float, plan: FitPlan) -> tuple[np.ndarray, float]:
-    target_samples = int(round(target_s * sr))
-    if plan.action == "empty" or len(audio) == 0:
-        return np.zeros(target_samples, dtype=np.float32), 0.0
-    speed = plan.speed if plan.action == "stretch" else 1.0
-    result = time_stretch(audio, sr, speed) if speed else audio
-    if len(result) < target_samples:
-        result = np.pad(result, (0, target_samples - len(result)))
+    ratio = trimmed_s / target_s
+    if speed_override is not None and float(speed_override) > 0:
+        speed = max(1.0, float(speed_override))
+        needs_condense = False
     else:
-        result = result[:target_samples]
-    return np.asarray(result, dtype=np.float32), float(speed or 1.0)
+        needs_condense = ratio > float(max_speed) + 1e-6
+        speed = max(1.0, ratio)
+        if needs_condense:
+            return FitResult(
+                trimmed, speed, action_override or "needs_condense",
+                trimmed_s, target_s, needs_condense=True,
+            )
+
+    if speed > 1.0:
+        stretched = time_stretch(trimmed, int(sr), speed, backend="ffmpeg")
+        default_action = (
+            "speed_up" if speed <= float(gentle_max_speed) + 1e-6
+            else "bounded_speed_up"
+        )
+    else:
+        stretched = trimmed
+        default_action = "pad"
+
+    if len(stretched) < target_samples:
+        stretched = np.pad(stretched, (0, target_samples - len(stretched)))
+    else:
+        stretched = stretched[:target_samples]
+    return FitResult(
+        np.asarray(stretched, dtype=np.float32),
+        float(speed),
+        action_override or default_action,
+        trimmed_s,
+        target_s,
+        needs_condense=False,
+    )

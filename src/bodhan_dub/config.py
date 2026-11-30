@@ -100,14 +100,24 @@ MAX_TRANSCRIBE_WINDOW_S = 30.0
 CHUNK_TARGET_S = 26.0  # safety margin below the 30 s API cap
 MIN_SPEECH_S = 0.12
 MIN_SILENCE_S = 0.20
+
+# VAD background-noise rejection. A frame is only speech evidence when it is
+# well above the measured noise floor and the resulting region is not merely a
+# stationary bed or a broadband click. These are conservative, dependency-free
+# heuristics; they favour skipping an unclear clip over hallucinating narration.
+VAD_NOISE_PERCENTILE = 20.0
+VAD_PEAK_PERCENTILE = 95.0
+VAD_MIN_CONTRAST_DB = 10.0
+VAD_STATIONARY_STD_DB = 3.0
+VAD_CLICK_MAX_S = 0.30
+VAD_CLICK_CREST_DB = 6.0
+VAD_MAX_FLATNESS = 0.45
+
 STRETCH_MIN = 0.85
 STRETCH_MAX = 1.20
-DEFAULT_STYLE = "educational lecture"
 
-# Optional speaker-identification defaults. ECAPA is used only when the
-# optional SpeechBrain dependency is installed; otherwise the pipeline falls
-# back to one speaker without failing the dubbing run.
-DEFAULT_SPEAKER_MODEL = "speechbrain/spkrec-ecapa-voxceleb"
+# Speaker grouping is pitch-only. It never loads a model or identifies a
+# person's gender; weak or noisy evidence falls back to one stable speaker.
 
 
 def env_key(*names: str, required: bool = False) -> str | None:
@@ -133,12 +143,9 @@ class Settings:
     code_mixed: bool = False
     style: str | None = None
     voice_gender: str = "female"
-    # Speaker identification. These are grouping thresholds, not gender clues.
-    speaker_backend: str = "ecapa"
-    speaker_model: str = DEFAULT_SPEAKER_MODEL
+    # Pitch-only speaker grouping. These are grouping thresholds, not gender clues.
+    speaker_backend: str = "pitch"
     speaker_sample_rate: int = 16_000
-    speaker_device: str = "cpu"
-    speaker_cache_dir: Path | None = None
     speaker_window_s: float = 2.5
     speaker_window_overlap_s: float = 0.5
     speaker_min_window_s: float = 0.8
@@ -147,15 +154,34 @@ class Settings:
     speaker_min_windows: int = 4
     speaker_min_windows_per_cluster: int = 2
     speaker_min_speech_s_per_cluster: float = 2.0
-    speaker_split_margin: float = 0.12
-    speaker_split_threshold: float = 0.82
+    speaker_pitch_fmin_hz: float = 70.0
+    speaker_pitch_fmax_hz: float = 400.0
+    speaker_min_rms: float = 0.005
+    speaker_min_autocorrelation: float = 0.35
+    speaker_min_voiced_fraction: float = 0.30
+    speaker_min_pitch_gap_semitones: float = 2.5
+    speaker_max_pitch_spread_ratio: float = 1.5
     speaker_min_confidence: float = 0.60
+    # VAD background rejection thresholds (see constants above).
+    vad_noise_percentile: float = VAD_NOISE_PERCENTILE
+    vad_peak_percentile: float = VAD_PEAK_PERCENTILE
+    vad_min_contrast_db: float = VAD_MIN_CONTRAST_DB
+    vad_stationary_std_db: float = VAD_STATIONARY_STD_DB
+    vad_click_max_s: float = VAD_CLICK_MAX_S
+    vad_click_crest_db: float = VAD_CLICK_CREST_DB
+    vad_max_flatness: float = VAD_MAX_FLATNESS
     max_workers: int = 4
     max_segment_workers: int = 4
     # Transport-level attempts inside each Bodhan client.
     max_transcribe_retries: int = 4
     max_translate_retries: int = 4
     max_synth_retries: int = 3
+    # Model revisions participate in cache keys. Defaults are additive: no CLI
+    # flag is needed, so existing command lines keep working unchanged.
+    transcribe_model_version: str = "1"
+    translate_model_version: str = "1"
+    speak_model_version: str = "1"
+    cache_schema_version: str = "v4"
     # Stage-level logical retries; kept independent from transport retries.
     max_transcribe_attempts: int = 2
     max_translate_attempts: int = 2
@@ -163,21 +189,30 @@ class Settings:
     max_seg_attempts: int = 3
     retry_base_delay_s: float = 0.5
     retry_max_delay_s: float = 8.0
-    # Optional selective QA.
-    qa_mode: str = "selective"
+    # Full back-transcription QA is the default so per-segment CER is measured,
+    # not estimated. 'selective'/'off' remain available as explicit cost overrides.
+    qa_mode: str = "full"
     qa_sample_rate: float = 0.25
     qa_sampling: str = "stratified"
     qa_seed: int = 0
     retry_on_qa_failure: bool = False
+    max_qa_attempts: int = 2
     # Deterministic sentence-aware segmentation.
     min_segment_s: float = 1.0
     max_segment_s: float = 12.0
     max_text_chars: int = 180
     comma_split_chars: int = 120
     cleanup_max_tokens: int = 3000
-    fit_policy: str = "speedfit-no-overlap"
-    max_speed: float = 1.35
+    max_speed: float = STRETCH_MAX
+    # Stretch above this is considered audible (phasey/hollow), so the measured
+    # feedback loop condenses the English and retries before accepting it.
+    gentle_max_speed: float = 1.12
     translation_overrides: Path | None = None
+    # Consecutive English segments translated together in one request. The
+    # markers are parsed back to individual segments by translation.py.
+    translation_window_segments: int = 4
+    translation_window_chars: int = 1000
+    condense_words_per_second: float = 2.6
     segment_silence_threshold_s: float = 0.25
     boundary_padding_s: float = 0.08
     cache_dir: Path | None = None
@@ -198,13 +233,17 @@ class Settings:
         self.translation_overrides = (
             Path(self.translation_overrides).expanduser().resolve() if self.translation_overrides else None
         )
-        self.speaker_cache_dir = (
-            Path(self.speaker_cache_dir).expanduser().resolve()
-            if self.speaker_cache_dir else self.out / ".cache" / "speaker"
-        )
         self.cache_dir = Path(self.cache_dir).expanduser().resolve() if self.cache_dir else self.out / ".cache"
         self.work_dir = Path(self.work_dir).expanduser().resolve() if self.work_dir else Path(tempfile.gettempdir()) / "bodhan_dub"
-        self.langs = [lang.strip().lower() for lang in self.langs if lang.strip()]
+        requested = [lang.strip().lower() for lang in self.langs if lang.strip()]
+        # Duplicate codes would make two workers write the same language folder
+        # and collapse the report entry. Keep order, drop duplicates.
+        seen_langs: set[str] = set()
+        self.langs = []
+        for lang in requested:
+            if lang not in seen_langs:
+                seen_langs.add(lang)
+                self.langs.append(lang)
         if not self.langs:
             raise ValueError("No target languages provided")
         unknown = [lang for lang in self.langs if lang not in SUPPORTED_LANGUAGES]
@@ -213,17 +252,16 @@ class Settings:
                 f"Unsupported language code(s): {', '.join(unknown)}. "
                 f"Supported: {', '.join(sorted(SUPPORTED_LANGUAGES))}"
             )
-        if self.style is None:
-            self.style = DEFAULT_STYLE
-        if self.style not in STYLES:
-            raise ValueError(f"Unsupported style {self.style!r}. Choose from: {', '.join(sorted(STYLES))}")
+        if self.style is not None and self.style not in STYLES:
+            raise ValueError(
+                f"Unsupported style {self.style!r}. "
+                f"Choose from: {', '.join(sorted(STYLES))}"
+            )
         if self.voice_gender not in {"female", "male"}:
             raise ValueError(f"Unsupported voice gender {self.voice_gender!r}. Choose from: female, male")
-        if self.speaker_backend not in {"ecapa", "off"}:
-            raise ValueError(f"Unsupported speaker backend {self.speaker_backend!r}. Choose from: ecapa, off")
-        self.speaker_model = str(self.speaker_model)
+        if self.speaker_backend not in {"pitch", "off"}:
+            raise ValueError(f"Unsupported speaker backend {self.speaker_backend!r}. Choose from: pitch, off")
         self.speaker_sample_rate = max(8_000, int(self.speaker_sample_rate))
-        self.speaker_device = str(self.speaker_device or "cpu")
         self.speaker_window_s = max(0.2, float(self.speaker_window_s))
         self.speaker_min_window_s = min(
             self.speaker_window_s, max(0.2, float(self.speaker_min_window_s))
@@ -237,11 +275,38 @@ class Settings:
         self.speaker_min_windows = max(2, int(self.speaker_min_windows))
         self.speaker_min_windows_per_cluster = max(2, int(self.speaker_min_windows_per_cluster))
         self.speaker_min_speech_s_per_cluster = max(0.5, float(self.speaker_min_speech_s_per_cluster))
-        self.speaker_split_margin = max(0.0, float(self.speaker_split_margin))
-        self.speaker_split_threshold = min(1.0, max(0.0, float(self.speaker_split_threshold)))
+        self.speaker_pitch_fmin_hz = max(40.0, float(self.speaker_pitch_fmin_hz))
+        self.speaker_pitch_fmax_hz = min(
+            1_000.0,
+            max(self.speaker_pitch_fmin_hz + 20.0, float(self.speaker_pitch_fmax_hz)),
+        )
+        self.speaker_min_rms = max(0.0, float(self.speaker_min_rms))
+        self.speaker_min_autocorrelation = min(
+            1.0, max(0.0, float(self.speaker_min_autocorrelation))
+        )
+        self.speaker_min_voiced_fraction = min(
+            1.0, max(0.05, float(self.speaker_min_voiced_fraction))
+        )
+        self.speaker_min_pitch_gap_semitones = max(
+            0.5, float(self.speaker_min_pitch_gap_semitones)
+        )
+        self.speaker_max_pitch_spread_ratio = max(
+            1.0, float(self.speaker_max_pitch_spread_ratio)
+        )
         self.speaker_min_confidence = min(1.0, max(0.0, float(self.speaker_min_confidence)))
+        self.vad_noise_percentile = min(49.0, max(1.0, float(self.vad_noise_percentile)))
+        self.vad_peak_percentile = min(99.0, max(float(self.vad_noise_percentile) + 1.0, float(self.vad_peak_percentile)))
+        self.vad_min_contrast_db = max(3.0, float(self.vad_min_contrast_db))
+        self.vad_stationary_std_db = max(0.0, float(self.vad_stationary_std_db))
+        self.vad_click_max_s = max(MIN_SPEECH_S, float(self.vad_click_max_s))
+        self.vad_click_crest_db = max(0.0, float(self.vad_click_crest_db))
+        self.vad_max_flatness = min(1.0, max(0.0, float(self.vad_max_flatness)))
         self.max_workers = max(1, int(self.max_workers))
         self.max_segment_workers = max(1, int(self.max_segment_workers))
+        self.transcribe_model_version = str(self.transcribe_model_version or "1")
+        self.translate_model_version = str(self.translate_model_version or "1")
+        self.speak_model_version = str(self.speak_model_version or "1")
+        self.cache_schema_version = str(self.cache_schema_version or "v4")
         for field_name in (
             "max_transcribe_retries", "max_translate_retries", "max_synth_retries",
             "max_transcribe_attempts", "max_translate_attempts", "max_synth_attempts",
@@ -256,23 +321,29 @@ class Settings:
             raise ValueError(f"Unsupported QA sampling {self.qa_sampling!r}. Choose from: stratified, random")
         self.qa_sample_rate = min(1.0, max(0.0, float(self.qa_sample_rate)))
         self.qa_seed = int(self.qa_seed)
+        self.max_qa_attempts = max(1, int(self.max_qa_attempts))
         self.min_segment_s = max(0.1, float(self.min_segment_s))
         self.max_segment_s = max(self.min_segment_s, float(self.max_segment_s))
         self.max_text_chars = max(20, int(self.max_text_chars))
         self.comma_split_chars = max(20, int(self.comma_split_chars))
         self.cleanup_max_tokens = max(256, int(self.cleanup_max_tokens))
-        if self.fit_policy not in {"stretch", "speedfit-no-overlap", "raw-overlap"}:
-            raise ValueError(
-                f"Unsupported fit policy {self.fit_policy!r}. "
-                "Choose from: stretch, speedfit-no-overlap, raw-overlap"
-            )
-        self.max_speed = max(1.0, float(self.max_speed))
+        # The assignment fixes the acceptable speed range at 0.85x-1.20x.
+        # Clamp here as well as in the fit planner so no CLI value can create a
+        # report that claims compliance while emitting a faster segment.
+        self.max_speed = min(STRETCH_MAX, max(1.0, float(self.max_speed)))
+        self.gentle_max_speed = min(
+            self.max_speed, max(1.0, float(self.gentle_max_speed))
+        )
+        self.translation_window_segments = max(1, int(self.translation_window_segments))
+        self.translation_window_chars = max(200, int(self.translation_window_chars))
+        self.condense_words_per_second = min(
+            6.0, max(1.0, float(self.condense_words_per_second))
+        )
         self.segment_silence_threshold_s = max(0.0, float(self.segment_silence_threshold_s))
         self.boundary_padding_s = max(0.0, float(self.boundary_padding_s))
         self.job_id = str(self.job_id or uuid.uuid4().hex[:12])
         self.out.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.speaker_cache_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
     @property

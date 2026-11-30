@@ -1,5 +1,3 @@
-import json
-
 import requests
 
 from bodhan_dub.clients import BodhanError, Cache, parse_json

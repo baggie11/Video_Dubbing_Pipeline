@@ -37,9 +37,6 @@ work/
 # Local-only development artifacts: diagnostics, one-off scripts, saved runs
 local_artifacts/
 
-# Downloaded speaker-embedding model (subsumed by .cache/, kept explicit for clarity)
-.cache/speaker/
-
 # Test coverage and editor/OS scratch files
 .coverage
 .coverage.*

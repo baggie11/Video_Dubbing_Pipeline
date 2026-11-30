@@ -1,48 +1,43 @@
-"""Lightweight, embedding-based speaker grouping with conservative fallbacks.
+"""Pitch-based speaker grouping with conservative fallbacks.
 
 This module is intentionally *not* a research-grade diarizer. It answers one
 question: how many distinct voices should the dubbing pipeline keep stable for
 this video? It never infers gender, clones a voice or changes target-language
 text.
 
-The embedder is optional. SpeechBrain is imported lazily, the model is cached
-per process, and every failure path degrades to a single default speaker so
-speaker detection can never stop dubbing.
+Speaker grouping uses only fundamental frequency (F0) estimated from short,
+overlapping windows of VAD speech. There is no embedding model, no SpeechBrain
+dependency and no voice printing. Every failure path degrades to a single
+default speaker so speaker detection can never stop dubbing.
 """
 
 from __future__ import annotations
 
 import logging
-import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, Sequence
 
 import numpy as np
+import soundfile as sf
 
-from .config import DEFAULT_SPEAKER_MODEL, Settings
+from .config import Settings
+from .media import read_wav_window
 
-DEFAULT_MODEL = DEFAULT_SPEAKER_MODEL
 DEFAULT_SAMPLE_RATE = 16_000
-
-
-class SpeakerModelUnavailable(RuntimeError):
-    """Raised when the optional embedding backend cannot be used."""
-
-
-class SpeakerEmbedder(Protocol):
-    """Encode mono waveforms at ``sample_rate`` into L2-normalized vectors."""
-
-    def encode(self, waveforms: list[np.ndarray], sample_rate: int) -> list[np.ndarray | None]: ...
+PITCH_FMIN_HZ = 70.0
+PITCH_FMAX_HZ = 400.0
+_FRAME_S = 0.04
+_HOP_S = 0.02
 
 
 @dataclass(frozen=True)
 class SpeechWindow:
-    """A speaker-identification window taken from a VAD speech interval."""
+    """A speaker-analysis window taken from a VAD speech interval."""
 
     start: float
     end: float
-    embedding: np.ndarray | None = None
+    pitch_hz: float | None = None
 
     @property
     def duration(self) -> float:
@@ -54,98 +49,11 @@ class SpeechWindow:
 
     @property
     def reliable(self) -> bool:
-        return self.embedding is not None
-
-
-def normalize(vector: np.ndarray) -> np.ndarray:
-    """L2-normalize a vector; a zero vector is returned unchanged."""
-    values = np.asarray(vector, dtype=np.float32).reshape(-1)
-    norm = float(np.linalg.norm(values))
-    if norm <= 1e-12:
-        return np.zeros_like(values)
-    return values / norm
-
-
-class ECAPASpeakerEmbedder:
-    """Cached SpeechBrain ECAPA-TDNN embedder.
-
-    ``torch`` and ``speechbrain`` are optional dependencies. The model is loaded
-    once per (model name, cache directory, device) combination and reused for
-    every window and every video in the process.
-    """
-
-    _cache: dict[tuple[str, str, str], Any] = {}
-    _lock = threading.Lock()
-
-    def __init__(
-        self,
-        model_name: str = DEFAULT_MODEL,
-        *,
-        cache_dir: Path | None = None,
-        device: str = "cpu",
-    ) -> None:
-        self.model_name = model_name
-        self.cache_dir = Path(cache_dir) if cache_dir else Path.home() / ".cache" / "bodhan_dub"
-        self.device = device
-
-    @classmethod
-    def _model_for(cls, embedder: "ECAPASpeakerEmbedder") -> Any:
-        key = (embedder.model_name, str(embedder.cache_dir), embedder.device)
-        with cls._lock:
-            if key in cls._cache:
-                return cls._cache[key]
-            try:
-                import speechbrain  # noqa: F401  # verifies the optional dependency
-                from speechbrain.inference.speaker import EncoderClassifier
-            except Exception as exc:  # pragma: no cover - depends on optional install
-                raise SpeakerModelUnavailable(
-                    f"SpeechBrain is not installed or could not be imported: {exc}"
-                ) from exc
-
-            savedir = embedder.cache_dir / "ecapa"
-            try:
-                savedir.mkdir(parents=True, exist_ok=True)
-                model = EncoderClassifier.from_hparams(
-                    source=embedder.model_name,
-                    savedir=str(savedir),
-                    run_opts={"device": embedder.device},
-                )
-            except Exception as exc:  # pragma: no cover - network/download failure
-                raise SpeakerModelUnavailable(
-                    f"could not load speaker model {embedder.model_name!r}: {exc}"
-                ) from exc
-            cls._cache[key] = model
-            return model
-
-    def encode(self, waveforms: list[np.ndarray], sample_rate: int) -> list[np.ndarray | None]:
-        if not waveforms:
-            return []
-        try:
-            import torch
-        except Exception as exc:  # pragma: no cover - depends on optional install
-            raise SpeakerModelUnavailable(f"torch is not installed: {exc}") from exc
-
-        model = self._model_for(self)
-        length = max(int(wave.shape[0]) for wave in waveforms)
-        if length <= 0:
-            return [None] * len(waveforms)
-        device = torch.device(self.device)
-        batch = torch.zeros((len(waveforms), length), dtype=torch.float32, device=device)
-        for index, wave in enumerate(waveforms):
-            values = np.asarray(wave, dtype=np.float32).reshape(-1)[:length]
-            if values.size:
-                batch[index, : values.size] = torch.from_numpy(values).to(device)
-        with torch.no_grad():
-            encoded = model.encode_batch(batch)
-        result: list[np.ndarray | None] = []
-        for item in encoded:
-            vector = normalize(item.detach().cpu().numpy())
-            result.append(vector if vector.size and float(np.linalg.norm(vector)) > 1e-6 else None)
-        return result
+        return self.pitch_hz is not None and self.pitch_hz > 0.0
 
 
 def resample_mono(audio: np.ndarray, source_sr: int, target_sr: int) -> np.ndarray:
-    """Resample mono audio to the embedder's sample rate."""
+    """Resample mono audio to the pitch-analysis sample rate."""
     values = np.asarray(audio, dtype=np.float32).reshape(-1)
     if source_sr == target_sr or values.size == 0:
         return values
@@ -157,40 +65,122 @@ def resample_mono(audio: np.ndarray, source_sr: int, target_sr: int) -> np.ndarr
             dtype=np.float32,
         )
     except Exception as exc:  # pragma: no cover - librosa is a pinned dependency
-        raise SpeakerModelUnavailable(f"audio resampling failed: {exc}") from exc
+        raise ValueError(f"audio resampling failed: {exc}") from exc
 
 
-def build_speaker_windows(
-    audio: np.ndarray,
+def _yin_pitch(
+    frame: np.ndarray,
     sr: int,
-    intervals: Sequence[Any],
-    settings: Settings,
-) -> list[SpeechWindow]:
-    """Create overlapping windows from VAD speech intervals.
+    *,
+    fmin: float,
+    fmax: float,
+    min_autocorrelation: float,
+) -> float | None:
+    """Estimate one frame's F0 with a small YIN-style difference function."""
+    values = np.asarray(frame, dtype=np.float32).reshape(-1).copy()
+    if values.size < 128:
+        return None
+    values -= float(np.mean(values))
+    energy = float(np.dot(values, values))
+    if energy <= 1e-8:
+        return None
 
-    Transcription chunks are deliberately not reused: they are optimized for
-    ASR and can contain several speaker turns. Windows here are short (with a
-    small overlap) and are capped so a long video stays bounded.
-    """
-    target_sr = max(1, int(settings.speaker_sample_rate))
-    resampled = resample_mono(audio, sr, target_sr)
-    window_s = max(settings.speaker_min_window_s, float(settings.speaker_window_s))
+    min_lag = max(2, int(sr / fmax))
+    max_lag = min(int(sr / fmin), values.size // 2)
+    if max_lag <= min_lag:
+        return None
+
+    size = 1 << (2 * values.size - 1).bit_length()
+    spectrum = np.fft.rfft(values, n=size)
+    autocorrelation = np.fft.irfft(spectrum * np.conj(spectrum), n=size)[: values.size]
+    difference = 2.0 * energy - 2.0 * autocorrelation[: max_lag + 1]
+    cumulative = np.cumsum(difference[1 : max_lag + 1])
+    lags = np.arange(1, max_lag + 1, dtype=np.float64)
+    cmnd = difference[1 : max_lag + 1] * lags / np.maximum(cumulative, 1e-12)
+
+    search = cmnd[min_lag - 1 : max_lag]
+    if search.size == 0:
+        return None
+    tau = int(np.argmin(search)) + min_lag
+
+    peak = float(autocorrelation[tau]) / (energy + 1e-12)
+    if peak < float(min_autocorrelation):
+        return None
+
+    refined = float(tau)
+    if 1 < tau < max_lag:
+        left, middle, right = (
+            float(difference[tau - 1]),
+            float(difference[tau]),
+            float(difference[tau + 1]),
+        )
+        denominator = 2.0 * (left - 2.0 * middle + right)
+        if abs(denominator) > 1e-12:
+            shift = (left - right) / denominator
+            refined = tau + float(np.clip(shift, -1.0, 1.0))
+
+    pitch = sr / max(refined, 1.0)
+    if pitch < fmin * 0.9 or pitch > fmax * 1.1:
+        return None
+    return float(pitch)
+
+
+def estimate_pitch(audio: np.ndarray, sr: int, settings: Settings) -> float | None:
+    """Return a robust median F0 for one window, or ``None`` when unvoiced."""
+    values = np.asarray(audio, dtype=np.float32).reshape(-1)
+    frame_length = max(256, int(round(_FRAME_S * sr)))
+    hop = max(64, int(round(_HOP_S * sr)))
+    if values.size < frame_length:
+        return None
+
+    global_rms = float(np.sqrt(np.mean(values * values) + 1e-12))
+    rms_floor = max(float(settings.speaker_min_rms), global_rms * 0.25)
+    pitches: list[float] = []
+    frames = 0
+    for start in range(0, values.size - frame_length + 1, hop):
+        frame = values[start : start + frame_length]
+        frames += 1
+        rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
+        if rms < rms_floor:
+            continue
+        pitch = _yin_pitch(
+            frame,
+            sr,
+            fmin=float(settings.speaker_pitch_fmin_hz),
+            fmax=float(settings.speaker_pitch_fmax_hz),
+            min_autocorrelation=float(settings.speaker_min_autocorrelation),
+        )
+        if pitch is not None:
+            pitches.append(pitch)
+
+    if frames == 0 or len(pitches) / frames < float(settings.speaker_min_voiced_fraction):
+        return None
+    return float(np.median(pitches))
+
+
+def _speaker_candidates(
+    intervals: Sequence[Any],
+    duration_s: float,
+    settings: Settings,
+) -> list[tuple[float, float]]:
+    """Choose bounded, timeline-distributed analysis windows from VAD intervals."""
+    window_s = max(float(settings.speaker_min_window_s), float(settings.speaker_window_s))
     overlap = min(max(0.0, float(settings.speaker_window_overlap_s)), window_s * 0.9)
     step = max(0.1, window_s - overlap)
 
-    candidates: list[SpeechWindow] = []
+    candidates: list[tuple[float, float]] = []
     for interval in intervals:
         start = max(0.0, float(interval.start))
-        end = min(len(resampled) / target_sr, float(interval.end))
+        end = min(duration_s, float(interval.end))
         if end - start <= 0:
             continue
         if end - start <= window_s:
-            candidates.append(SpeechWindow(start, end))
+            candidates.append((start, end))
             continue
         cursor = start
         while cursor + settings.speaker_min_window_s <= end + 1e-6:
             stop = min(cursor + window_s, end)
-            candidates.append(SpeechWindow(cursor, stop))
+            candidates.append((cursor, stop))
             if stop >= end - 1e-6:
                 break
             cursor += step
@@ -201,108 +191,123 @@ def build_speaker_windows(
             int(round(value)) for value in np.linspace(0, len(candidates) - 1, limit)
         })
         candidates = [candidates[index] for index in picked]
-
-    for index, window in enumerate(candidates):
-        first = int(round(window.start * target_sr))
-        last = int(round(window.end * target_sr))
-        if last <= first:
-            continue
-        reliable = window.duration >= settings.speaker_min_window_s
-        if not reliable:
-            continue
-        candidates[index] = SpeechWindow(window.start, window.end, np.zeros(1, dtype=np.float32))
     return candidates
 
 
-def _mean_pairwise_similarity(embeddings: np.ndarray, members: Sequence[int]) -> float:
-    if len(members) < 2:
-        return 1.0
-    subset = embeddings[list(members)]
-    scores = subset @ subset.T
-    upper = scores[np.triu_indices(len(members), k=1)]
-    return float(np.mean(upper)) if upper.size else 1.0
+def build_speaker_windows(
+    audio: np.ndarray,
+    sr: int,
+    intervals: Sequence[Any],
+    settings: Settings,
+) -> list[SpeechWindow]:
+    """Create overlapping pitch-analysis windows from VAD speech intervals."""
+    target_sr = max(1, int(settings.speaker_sample_rate))
+    resampled = resample_mono(audio, sr, target_sr)
+    candidates = _speaker_candidates(intervals, len(resampled) / target_sr, settings)
+    windows: list[SpeechWindow] = []
+    for start, end in candidates:
+        pitch = None
+        if end - start >= settings.speaker_min_window_s:
+            first = int(round(start * target_sr))
+            last = int(round(end * target_sr))
+            if last > first:
+                pitch = estimate_pitch(resampled[first:last], target_sr, settings)
+        windows.append(SpeechWindow(start, end, pitch))
+    return windows
 
 
-def _cluster_embeddings(
-    embeddings: np.ndarray,
+def build_speaker_windows_from_file(
+    path: Path,
+    sr: int,
+    intervals: Sequence[Any],
+    settings: Settings,
+) -> list[SpeechWindow]:
+    """Same windows as :func:`build_speaker_windows`, but reads only each window."""
+    target_sr = max(1, int(settings.speaker_sample_rate))
+    duration_s = float(sf.info(str(path)).duration)
+    candidates = _speaker_candidates(intervals, duration_s, settings)
+    windows: list[SpeechWindow] = []
+    for start, end in candidates:
+        pitch = None
+        if end - start >= settings.speaker_min_window_s:
+            audio, read_sr = read_wav_window(path, start, end)
+            values = resample_mono(audio, read_sr, target_sr)
+            if len(values) > 0:
+                pitch = estimate_pitch(values, target_sr, settings)
+        windows.append(SpeechWindow(start, end, pitch))
+    return windows
+
+
+def _window_duration(windows: Sequence[SpeechWindow], members: Sequence[int]) -> float:
+    return float(sum(windows[index].duration for index in members))
+
+
+def _cluster_pitches(
     windows: Sequence[SpeechWindow],
     settings: Settings,
 ) -> tuple[list[list[int]], dict[str, Any]]:
-    """Conservative agglomerative split, at most ``max_speakers`` clusters."""
-    n = len(embeddings)
-    clusters: list[list[int]] = [list(range(n))]
+    """Conservative 1-D split of log-pitch values, at most max_speakers clusters."""
+    reliable = [index for index, window in enumerate(windows) if window.reliable]
+    if not reliable:
+        return [[]], {"pitch_gap_semitones": [], "within_spread_semitones": [], "cluster_sizes": []}
+    log_pitch = np.log2(np.array([windows[i].pitch_hz for i in reliable], dtype=float))
+    clusters: list[list[int]] = [list(range(len(reliable)))]
     diagnostics: dict[str, Any] = {
-        "within_similarity": [],
-        "between_similarity": [],
-        "separation": [],
+        "pitch_gap_semitones": [],
+        "within_spread_semitones": [],
         "cluster_sizes": [],
     }
-    similarity = embeddings @ embeddings.T
+
     min_per_cluster = max(2, int(settings.speaker_min_windows_per_cluster))
     min_speech = max(0.5, float(settings.speaker_min_speech_s_per_cluster))
-    margin = max(0.0, float(settings.speaker_split_margin))
-    max_between = float(settings.speaker_split_threshold)
+    min_gap = max(0.5, float(settings.speaker_min_pitch_gap_semitones))
+    spread_ratio = max(1.0, float(settings.speaker_max_pitch_spread_ratio))
 
     while len(clusters) < max(1, int(settings.speaker_max_speakers)):
-        best: tuple[float, int, list[int], list[int], float, float, float] | None = None
+        best: tuple[float, int, int, float, list[int], list[int]] | None = None
         for cluster_index, members in enumerate(clusters):
             if len(members) < 2 * min_per_cluster:
                 continue
-            centroid = normalize(np.mean(embeddings[list(members)], axis=0))
-            affinity = embeddings[np.asarray(members)] @ centroid
-            outlier = members[int(np.argmin(affinity))]
-            remaining = [member for member in members if member != outlier]
-            ordered = sorted(remaining, key=lambda member: (-float(similarity[outlier, member]), member))
-            group_a = [outlier] + ordered[: min_per_cluster - 1]
-            group_b = [member for member in members if member not in set(group_a)]
-            if len(group_a) < min_per_cluster or len(group_b) < min_per_cluster:
-                continue
-            for _ in range(3):
-                centre_a = normalize(np.mean(embeddings[group_a], axis=0))
-                centre_b = normalize(np.mean(embeddings[group_b], axis=0))
-                scores_a = embeddings[np.asarray(members)] @ centre_a
-                scores_b = embeddings[np.asarray(members)] @ centre_b
-                new_a = [
-                    member for position, member in enumerate(members)
-                    if float(scores_a[position]) >= float(scores_b[position])
-                ]
-                new_b = [member for member in members if member not in new_a]
-                if len(new_a) < min_per_cluster or len(new_b) < min_per_cluster:
-                    break
-                if new_a == group_a and new_b == group_b:
-                    break
-                group_a, group_b = new_a, new_b
-            if len(group_a) < min_per_cluster or len(group_b) < min_per_cluster:
-                continue
-            within = min(
-                _mean_pairwise_similarity(embeddings, group_a),
-                _mean_pairwise_similarity(embeddings, group_b),
-            )
-            between = float(np.mean([
-                similarity[a, b] for a in group_a for b in group_b
-            ]))
-            separation = within - between
-            speech_a = sum(windows[member].duration for member in group_a)
-            speech_b = sum(windows[member].duration for member in group_b)
-            if separation < margin or between > max_between:
-                continue
-            if speech_a < min_speech or speech_b < min_speech:
-                continue
-            candidate = (separation, cluster_index, group_a, group_b, within, between, separation)
-            if best is None or candidate[0] > best[0]:
-                best = candidate
+            ordered = sorted(members, key=lambda member: log_pitch[member])
+            for cut in range(min_per_cluster, len(ordered) - min_per_cluster + 1):
+                left, right = ordered[:cut], ordered[cut:]
+                gap = float(12.0 * (log_pitch[right[0]] - log_pitch[left[-1]]))
+                if gap < min_gap:
+                    continue
+                left_spread = float(12.0 * (log_pitch[left[-1]] - log_pitch[left[0]]))
+                right_spread = float(12.0 * (log_pitch[right[-1]] - log_pitch[right[0]]))
+                # Use the tighter side as the local noise estimate. A wider
+                # remaining side may contain another speaker cluster; requiring
+                # it to be tight would prevent ever finding more than two voices.
+                within_spread = min(left_spread, right_spread)
+                if gap < spread_ratio * within_spread:
+                    continue
+                if (
+                    _window_duration(windows, [reliable[i] for i in left]) < min_speech
+                    or _window_duration(windows, [reliable[i] for i in right]) < min_speech
+                ):
+                    continue
+                candidate = (gap, cluster_index, cut, within_spread, left, right)
+                if best is None or candidate[0] > best[0]:
+                    best = candidate
         if best is None:
             break
-        _, cluster_index, group_a, group_b, within, between, separation = best
-        clusters[cluster_index] = group_a
-        clusters.append(group_b)
-        diagnostics["within_similarity"].append(round(within, 4))
-        diagnostics["between_similarity"].append(round(between, 4))
-        diagnostics["separation"].append(round(separation, 4))
 
-    clusters.sort(key=lambda members: (windows[members[0]].start, members[0]))
-    diagnostics["cluster_sizes"] = [len(members) for members in clusters]
-    return clusters, diagnostics
+        gap, cluster_index, _, within_spread, left, right = best
+        clusters[cluster_index] = [reliable[index] for index in left]
+        clusters.append([reliable[index] for index in right])
+        diagnostics["pitch_gap_semitones"].append(round(gap, 3))
+        diagnostics["within_spread_semitones"].append(round(within_spread, 3))
+
+    ordered_clusters = []
+    for members in clusters:
+        window_members = [reliable[index] for index in members]
+        ordered_clusters.append(
+            sorted(window_members, key=lambda index: (windows[index].start, index))
+        )
+    ordered_clusters.sort(key=lambda members: (windows[members[0]].start, members[0]))
+    diagnostics["cluster_sizes"] = [len(members) for members in ordered_clusters]
+    return ordered_clusters, diagnostics
 
 
 @dataclass
@@ -358,13 +363,13 @@ def _fallback_result(
         speakers={"speaker_0": {"confidence": round(confidence, 4)}},
         assignments=assignments,
         diagnostics={
-            "backend": settings.speaker_backend,
-            "model": settings.speaker_model if settings.speaker_backend != "off" else "disabled",
+            "backend": "pitch" if settings.speaker_backend != "off" else "disabled",
+            "model": "none",
             "speech_windows": len(windows),
-            "embedding_windows": 0,
+            "pitch_windows": 0,
+            "pitch_hz": [],
             "cluster_sizes": [len(windows)] if windows else [],
-            "within_similarity": [],
-            "between_similarity": [],
+            "pitch_gap_semitones": [],
             "confidence": round(confidence, 4),
             "fallback": reason,
         },
@@ -372,96 +377,58 @@ def _fallback_result(
     )
 
 
-def identify_speakers(
-    audio: np.ndarray,
-    sr: int,
-    intervals: Sequence[Any],
+def _identify_from_windows(
+    windows: Sequence[SpeechWindow],
     settings: Settings,
     *,
-    embedder: SpeakerEmbedder | None = None,
     logger: logging.Logger | None = None,
 ) -> SpeakerDetection:
-    """Group speech windows into stable speaker IDs, never raising on failure."""
+    """Group prebuilt speech windows by pitch, never raising on failure."""
     try:
-        windows = build_speaker_windows(audio, sr, intervals, settings)
         if not windows:
             return _fallback_result("insufficient_audio", windows, settings)
         if settings.speaker_backend == "off" or int(settings.speaker_max_speakers) <= 1:
             return _fallback_result("disabled", windows, settings, confidence=1.0)
 
-        reliable = [index for index, window in enumerate(windows) if window.reliable]
-        if len(reliable) < int(settings.speaker_min_windows):
-            return _fallback_result("insufficient_embeddings", windows, settings, confidence=0.5)
+        reliable_indices = [index for index, window in enumerate(windows) if window.reliable]
+        if len(reliable_indices) < int(settings.speaker_min_windows):
+            return _fallback_result("insufficient_pitch", windows, settings, confidence=0.5)
 
-        if embedder is None:
-            embedder = ECAPASpeakerEmbedder(
-                settings.speaker_model,
-                cache_dir=settings.speaker_cache_dir,
-                device=settings.speaker_device,
-            )
-        target_sr = int(settings.speaker_sample_rate)
-        resampled_audio = resample_mono(audio, sr, target_sr)
-        waveforms = [
-            resampled_audio[
-                int(round(windows[index].start * target_sr)):
-                int(round(windows[index].end * target_sr))
-            ]
-            for index in reliable
-        ]
-        vectors = embedder.encode(waveforms, target_sr)
-        encoded: dict[int, np.ndarray] = {}
-        for index, vector in zip(reliable, vectors):
-            if vector is None:
-                continue
-            normalized = normalize(vector)
-            if normalized.size and float(np.linalg.norm(normalized)) > 1e-6:
-                encoded[index] = normalized
-        if len(encoded) < int(settings.speaker_min_windows):
-            return _fallback_result("insufficient_embeddings", windows, settings, confidence=0.5)
-
-        reliable_indices = sorted(encoded)
-        embeddings = np.stack([encoded[index] for index in reliable_indices])
-        clusters, cluster_info = _cluster_embeddings(
-            embeddings, [windows[index] for index in reliable_indices], settings
-        )
-        labels = [0] * len(reliable_indices)
+        clusters, cluster_info = _cluster_pitches(windows, settings)
+        labels = [0] * len(windows)
         for label, members in enumerate(clusters):
             for member in members:
                 labels[member] = label
 
-        separation_values = cluster_info["separation"]
-        # A split at the margin scores 0.5; a separation of twice the margin is
-        # treated as full confidence. This keeps weak-but-admissible splits from
-        # being discarded while still rejecting marginal ones below min_confidence.
+        gaps = cluster_info["pitch_gap_semitones"]
         confidence = 1.0 if len(clusters) == 1 else float(
             np.clip(
-                max(separation_values) / max(0.05, 2.0 * settings.speaker_split_margin),
+                max(gaps) / max(0.5, 2.0 * float(settings.speaker_min_pitch_gap_semitones)),
                 0.0,
                 1.0,
             )
         )
-        if len(clusters) > 1 and confidence < settings.speaker_min_confidence:
-            labels = [0] * len(reliable_indices)
-            clusters = [list(range(len(reliable_indices)))]
+        if len(clusters) > 1 and confidence < float(settings.speaker_min_confidence):
+            clusters = [list(reliable_indices)]
+            labels = [0] * len(windows)
             cluster_info["cluster_sizes"] = [len(reliable_indices)]
             fallback = "low_confidence"
         else:
             fallback = ""
 
         assignments: list[tuple[float, float, int]] = []
-        for member, index in enumerate(reliable_indices):
+        for index in reliable_indices:
             window = windows[index]
-            assignments.append((window.start, window.end, labels[member]))
+            assignments.append((window.start, window.end, labels[index]))
         for index, window in enumerate(windows):
-            if index in encoded:
+            if index in reliable_indices:
                 continue
             label = 0
             best_overlap = 0.0
             for win_start, win_end, assigned in assignments:
                 overlap = max(0.0, min(window.end, win_end) - max(window.start, win_start))
                 if overlap > best_overlap + 1e-9:
-                    best_overlap, best_overlap_label = overlap, assigned
-                    label = best_overlap_label
+                    best_overlap, label = overlap, assigned
             if best_overlap <= 0.0 and assignments:
                 nearest = min(
                     assignments,
@@ -471,54 +438,82 @@ def identify_speakers(
             assignments.append((window.start, window.end, label))
 
         speakers = {
-            f"speaker_{label}": {
-                "confidence": round(
-                    confidence if len(clusters) == 1 else
-                    float(np.clip(confidence * min(1.0, len(members) / max(1, settings.speaker_min_windows_per_cluster * 2)), 0.0, 1.0)),
-                    4,
-                )
-            }
-            for label, members in enumerate(clusters)
+            f"speaker_{label}": {"confidence": round(confidence, 4)}
+            for label in range(len(clusters))
         }
         detection = SpeakerDetection(
             speaker_count=max(1, len(clusters)),
             speakers=speakers,
             assignments=assignments,
             diagnostics={
-                "backend": settings.speaker_backend,
-                "model": settings.speaker_model,
+                "backend": "pitch",
+                "model": "none",
                 "speech_windows": len(windows),
-                "embedding_windows": len(encoded),
+                "pitch_windows": len(reliable_indices),
+                "pitch_hz": [
+                    round(windows[index].pitch_hz, 2)
+                    for index in reliable_indices
+                    if windows[index].pitch_hz is not None
+                ],
                 "cluster_sizes": cluster_info["cluster_sizes"],
-                "within_similarity": cluster_info["within_similarity"],
-                "between_similarity": cluster_info["between_similarity"],
-                "separation": cluster_info["separation"],
+                "pitch_gap_semitones": cluster_info["pitch_gap_semitones"],
+                "within_spread_semitones": cluster_info["within_spread_semitones"],
                 "confidence": round(confidence, 4),
                 "fallback": fallback,
             },
             fallback=fallback,
         )
         if fallback and logger is not None:
-            logger.warning("speaker clustering fell back to one speaker", extra={
+            logger.warning("pitch speaker clustering fell back to one speaker", extra={
                 "stage": "speaker", "reason": fallback,
             })
         if logger is not None:
             logger.info("speaker detection complete", extra={
                 "stage": "speaker",
+                "backend": "pitch",
                 "speaker_count": detection.speaker_count,
-                "embedding_windows": len(encoded),
+                "pitch_windows": len(reliable_indices),
                 "cluster_sizes": cluster_info["cluster_sizes"],
                 "confidence": detection.diagnostics["confidence"],
             })
         return detection
     except Exception as exc:
         if logger is not None:
-            logger.warning("speaker detection failed; using one speaker", extra={
+            logger.warning("pitch speaker detection failed; using one speaker", extra={
                 "stage": "speaker", "error": f"{type(exc).__name__}: {exc}",
             })
         return _fallback_result(
-            f"model_error:{type(exc).__name__}",
-            locals().get("windows", []),
+            f"pitch_error:{type(exc).__name__}",
+            windows,
             settings,
             confidence=0.0,
         )
+
+
+def identify_speakers(
+    audio: np.ndarray,
+    sr: int,
+    intervals: Sequence[Any],
+    settings: Settings,
+    *,
+    logger: logging.Logger | None = None,
+) -> SpeakerDetection:
+    """In-memory compatibility entry point for pitch speaker grouping."""
+    windows = build_speaker_windows(audio, sr, intervals, settings)
+    return _identify_from_windows(windows, settings, logger=logger)
+
+
+def identify_speakers_from_file(
+    path: Path,
+    sr: int,
+    intervals: Sequence[Any],
+    settings: Settings,
+    *,
+    logger: logging.Logger | None = None,
+) -> SpeakerDetection:
+    """Bounded-memory entry point used by the long-video source path."""
+    windows = build_speaker_windows_from_file(path, sr, intervals, settings)
+    return _identify_from_windows(windows, settings, logger=logger)
+
+
+identify_speakers_from_file.supports_file = True

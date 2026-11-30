@@ -1,11 +1,10 @@
 from bodhan_dub.glossary import Glossary
 
 
-def test_english_side_hint_order_is_stable():
+def test_relevant_terms_preserve_transcript_order():
     glossary = Glossary(terms=["Zebra", "alpha", "Beta"])
 
-    first = glossary.english_side("ALPHA beta ZEBRA")
-    second = glossary.english_side("ALPHA beta ZEBRA")
+    first = glossary.relevant_terms("ALPHA beta ZEBRA")
+    second = glossary.relevant_terms("ALPHA beta ZEBRA")
 
-    assert first == second
-    assert "alpha, Beta, Zebra" in first
+    assert first == second == ["Zebra", "alpha", "Beta"]

@@ -20,23 +20,21 @@ dependencies = [
     "fastapi==0.115.0",
     "uvicorn==0.30.0",
     "python-multipart==0.0.20",
+    "pika==1.3.2",
+    "psycopg[binary]==3.2.3",
+    "boto3==1.37.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest==9.1.1",
 ]
-# Speaker grouping is optional: without it the pipeline degrades to one voice.
-# The first run downloads speechbrain/spkrec-ecapa-voxceleb (~100 MB) into the
-# run's .cache/speaker directory.
-speaker = [
-    "speechbrain>=1.0,<2",
-    "torch>=2.0,<3",
-]
 
 [project.scripts]
 bodhan-dub = "bodhan_dub.__main__:main"
 bodhan-dub-web = "bodhan_dub.webui:main"
+bodhan-dub-api = "bodhan_dub.service.small:api_main"
+bodhan-dub-worker = "bodhan_dub.service.small:worker_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

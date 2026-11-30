@@ -3,7 +3,7 @@ import threading
 from pathlib import Path
 
 from bodhan_dub.accounting import CostLedger
-from bodhan_dub.clients import Cache, SpeakClient, TranslateClient, digest, short_digest
+from bodhan_dub.clients import Cache, SpeakClient, TranslateClient, digest
 from bodhan_dub.config import Settings
 from conftest import wav_bytes
 
@@ -26,15 +26,6 @@ def test_cache_invalidates_when_model_parameters_change(tmp_path):
     cache.put_json("translate", first, {"translation": "A"})
     assert cache.get_json("translate", second) is None
     assert digest(first) != digest(second)
-
-
-def test_legacy_short_key_entries_are_still_readable(tmp_path):
-    cache = Cache(tmp_path, logging.getLogger("test"))
-    payload = {"op": "speak", "input": "hello"}
-    legacy = tmp_path / "speak" / f"{short_digest(payload)}.wav"
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    legacy.write_bytes(b"RIFFfake")
-    assert cache.get_bytes("speak", payload) == b"RIFFfake"
 
 
 def test_real_clients_record_accounting_events_without_network(tmp_path, monkeypatch):

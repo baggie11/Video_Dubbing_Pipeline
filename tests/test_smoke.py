@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import io
 import os
-import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +16,7 @@ import soundfile as sf
 
 from bodhan_dub import pipeline
 from bodhan_dub.config import Settings
+from conftest import make_test_video
 
 HINDI = "नमस्ते शिक्षक"
 
@@ -78,22 +78,12 @@ class FakeClients:
         self.llm = FakeLLM()
 
 
-def make_video(path: Path, seconds: float = 3.0) -> Path:
-    subprocess.run([
-        "ffmpeg", "-y", "-v", "error",
-        "-f", "lavfi", "-i", f"color=c=black:s=320x240:d={seconds}",
-        "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path),
-    ], check=True)
-    return path
-
-
 def test_offline_smoke(tmp_path, monkeypatch):
     monkeypatch.setenv("BODHAN_TRANSCRIBE_KEY", "test-key")
     monkeypatch.setenv("BODHAN_TRANSLATE_KEY", "test-key")
     monkeypatch.setenv("BODHAN_SPEAK_KEY", "test-key")
     monkeypatch.setattr(pipeline, "Clients", FakeClients)
-    video = make_video(tmp_path / "input.mp4")
+    video = make_test_video(tmp_path / "input.mp4")
     settings = Settings(input=video, langs=["hi"], out=tmp_path / "out", use_llm=False, max_workers=2)
     result = pipeline.run_pipeline(settings)
 

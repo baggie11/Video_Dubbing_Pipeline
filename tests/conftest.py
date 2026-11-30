@@ -15,13 +15,31 @@ if str(SRC) not in sys.path:
 
 
 def make_test_video(path: Path, seconds: float = 3.0, tone: str = "four plus five equals nine") -> Path:
-    """Create a tiny synthetic clip with a real audio bed."""
+    """Create a tiny clip with gated tone bursts and real silences.
+
+    A continuous sine looks like a background bed to the stricter VAD, so the
+    fixture now imitates short speech bursts separated by quiet gaps.
+    """
+    sr = 16_000
+    samples = int(sr * seconds)
+    times = np.arange(samples, dtype=np.float32) / sr
+    envelope = np.zeros(samples, dtype=np.float32)
+    for start in np.arange(0.0, seconds, 0.5):
+        first = int(start * sr)
+        last = min(samples, int((start + 0.35) * sr))
+        if last > first:
+            envelope[first:last] = np.hanning(last - first)
+    audio = (0.35 * np.sin(2 * np.pi * 440 * times) * envelope).astype(np.float32)
+
+    wav = path.parent / f"{path.stem}_speech.wav"
+    sf.write(wav, audio, sr, subtype="PCM_16")
     subprocess.run([
         "ffmpeg", "-y", "-v", "error",
         "-f", "lavfi", "-i", f"color=c=black:s=320x240:d={seconds}",
-        "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+        "-i", str(wav),
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path),
     ], check=True)
+    wav.unlink(missing_ok=True)
     return path
 
 

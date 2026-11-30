@@ -1,6 +1,6 @@
 import logging
 
-from bodhan_dub.voices import choose_voice
+from bodhan_dub.voices import alternate_voice, choose_voice
 
 
 class DisabledLLM:
@@ -86,3 +86,15 @@ def test_voice_mapping_is_deterministic_and_uses_only_library_voices():
 def test_unknown_override_falls_back_to_library():
     plan = chooser(speaker=0, speaker_count=1, overrides={"ta": {"voice": "NotARealVoice"}})
     assert plan.voice == "Anitha"
+
+
+def test_qa_recovery_voice_is_different_and_language_local():
+    for lang in ("hi", "ta", "bn", "te", "mr"):
+        plan = choose_voice(
+            lang, 0, None, {}, DisabledLLM(), logging.getLogger("test"),
+            speaker_count=1,
+        )
+        retry = alternate_voice(plan, lang, plan.style)
+        assert retry is not None
+        assert retry.voice != plan.voice
+        assert retry.gender in {"male", "female"}

@@ -19,10 +19,22 @@ from typing import Any
 from .audio_mix import Placement, build_audio_track
 from .clients import Cache
 from .logging_utils import setup_logging
-from .media import extract_audio_48k, mux_video, probe, read_wav, write_wav
-from .pipeline import write_srt
-from .sync import measure_segment_sync, measure_stream_alignment, retime_segments_to_onsets
-from .timing import FitPlan, apply_fit
+from .media import (
+    extract_audio_48k,
+    measure_loudness,
+    mux_video,
+    probe,
+    read_wav,
+    write_srt,
+    write_wav,
+)
+from .sync import (
+    correct_placement_sync,
+    measure_segment_sync,
+    measure_stream_alignment,
+    retime_segments_to_onsets,
+)
+from .timing import fit_clip
 from .vad import SpeechInterval
 
 
@@ -83,6 +95,7 @@ def remix_outputs(out: Path, langs: list[str] | None = None, *, logger: Any = No
                 segment_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
                 write_srt(data.get("segments", []), out / lang / f"subtitles.{lang}.srt")
             placements: list[Placement] = []
+            paired: list[tuple[dict[str, Any], Placement]] = []
             missing = 0
             for record in data.get("segments", []):
                 if not record.get("translation") or not str(record.get("status", "")).startswith("ok"):
@@ -95,29 +108,51 @@ def remix_outputs(out: Path, langs: list[str] | None = None, *, logger: Any = No
                 synth = work / f"{lang}_{record['id']}_raw.wav"
                 synth.write_bytes(raw)
                 audio, sr = read_wav(synth, target_sr=24000)
-                fit = FitPlan(
-                    action=str(record.get("fit_action") or "pad"),
-                    speed=float(record.get("speed") or 1.0),
-                    reason="reconstructed from cached TTS",
+                target_s = float(record.get("fit_target_s") or 0) or max(
+                    0.2, float(record["end"]) - float(record["start"]),
                 )
-                fitted, _ = apply_fit(audio, sr, max(0.2, float(record["end"]) - float(record["start"])), fit)
+                fitted = fit_clip(
+                    audio, sr, target_s,
+                    speed_override=float(record.get("speed") or 0) or None,
+                    action_override=str(record.get("fit_action") or "pad"),
+                )
                 fit_path = work / f"{lang}_{record['id']}_fit.wav"
-                write_wav(fit_path, fitted, sr)
-                placements.append(Placement(float(record["start"]), float(record["end"]), fit_path))
+                write_wav(fit_path, fitted.audio, sr)
+                placement = Placement(float(record["start"]), float(record["end"]), fit_path)
+                placements.append(placement)
+                paired.append((record, placement))
 
-            mixed = build_audio_track(
-                placements, original_audio, work / f"{lang}_mixed.wav", duration, logger,
-                work_dir=work, source_intervals=intervals,
-            )
-            staged = work / f"video.{lang}.mp4"
-            mux_video(video_input, mixed, staged, duration)
             final = out / lang / f"video.{lang}.mp4"
-            os.replace(staged, final)
+            sync_passes = 0
+            while True:
+                mixed = build_audio_track(
+                    placements, original_audio, work / f"{lang}_mixed.wav", duration, logger,
+                    work_dir=work, source_intervals=intervals,
+                )
+                staged = work / f"video.{lang}.mp4"
+                mux_video(video_input, mixed, staged, duration)
+                os.replace(staged, final)
 
-            # Re-measure sync on the rebuilt file and refresh the report entry.
-            dubbed16, dubbed_sr = read_wav(work / "speech_only.wav", target_sr=16000)
-            sync = measure_segment_sync(source16, source_sr, dubbed16, dubbed_sr, data.get("segments", []))
+                # Re-measure sync on the rebuilt file and correct any outlier.
+                dubbed16, dubbed_sr = read_wav(work / "speech_only.wav", target_sr=16000)
+                sync = measure_segment_sync(source16, source_sr, dubbed16, dubbed_sr, data.get("segments", []))
+                if (sync["max_abs_ms"] is None or sync["max_abs_ms"] <= 250 or sync_passes >= 2):
+                    break
+                offsets = {
+                    str(item["id"]): float(item["offset_ms"])
+                    for item in sync.get("per_segment", [])
+                }
+                if not correct_placement_sync(paired, offsets, work, threshold_ms=250.0):
+                    break
+                sync_passes += 1
+                segment_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                write_srt(data.get("segments", []), out / lang / f"subtitles.{lang}.srt")
+
             alignment = measure_stream_alignment(final).to_dict()
+            try:
+                measured_lufs = measure_loudness(final)
+            except Exception:  # pragma: no cover - diagnostic only
+                measured_lufs = None
             lang_report = report.setdefault("languages", {}).setdefault(lang, {})
             lang_report.update({
                 "max_start_offset_ms": sync["max_abs_ms"] or 0,
@@ -125,6 +160,8 @@ def remix_outputs(out: Path, langs: list[str] | None = None, *, logger: Any = No
                 "sync_measured_segments": sync["measured"],
                 "sync_offsets_ms": sync["offsets_ms"],
                 "sync_per_segment": sync["per_segment"],
+                "sync_correction_passes": sync_passes,
+                "measured_lufs": measured_lufs,
                 "stream_alignment": alignment,
             })
             results[lang] = {
@@ -145,21 +182,30 @@ def remix_outputs(out: Path, langs: list[str] | None = None, *, logger: Any = No
         languages = list(report.get("languages", {}).values())
         targets = report.setdefault("quality_targets", {})
         if "segment_sync_ms" in targets:
-            targets["segment_sync_ms"]["observed_max_ms"] = max(
-                (p.get("max_start_offset_ms", 0) for p in languages), default=0
-            )
+            sync_max = max((p.get("max_start_offset_ms", 0) for p in languages), default=0)
+            targets["segment_sync_ms"]["observed_max_ms"] = sync_max
             targets["segment_sync_ms"]["measured_segments"] = sum(
                 p.get("sync_measured_segments", 0) for p in languages
             )
+            targets["segment_sync_ms"]["passed"] = sync_max <= 300
         if "total_length" in targets:
             targets["total_length"]["observed_delta_ms"] = round(max(
                 [abs(p.get("output_duration_s", duration) - duration) * 1000 for p in languages]
                 + [abs(p.get("stream_alignment", {}).get("duration_delta_ms", 0)) for p in languages]
                 or [0]
             ), 1)
-            targets["total_length"]["stream_start_delta_ms"] = round(max(
+            stream_start = round(max(
                 (abs(p.get("stream_alignment", {}).get("start_delta_ms", 0)) for p in languages), default=0
             ), 2)
+            targets["total_length"]["stream_start_delta_ms"] = stream_start
+            targets["total_length"]["passed"] = (
+                targets["total_length"]["observed_delta_ms"] <= 100 and stream_start <= 20
+            )
+        if "loudness" in targets:
+            lufs = [float(p["measured_lufs"]) for p in languages if p.get("measured_lufs") is not None]
+            observed = round(sum(lufs) / len(lufs), 1) if lufs else None
+            targets["loudness"]["observed_integrated_lufs"] = observed
+            targets["loudness"]["passed"] = observed is not None and abs(observed + 16.0) <= 1.0
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         return report
     finally:
