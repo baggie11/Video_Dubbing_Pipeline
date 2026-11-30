@@ -115,7 +115,6 @@ VAD_MAX_FLATNESS = 0.45
 
 STRETCH_MIN = 0.85
 STRETCH_MAX = 1.20
-DEFAULT_STYLE = "educational lecture"
 
 # Speaker grouping is pitch-only. It never loads a model or identifies a
 # person's gender; weak or noisy evidence falls back to one stable speaker.
@@ -177,6 +176,12 @@ class Settings:
     max_transcribe_retries: int = 4
     max_translate_retries: int = 4
     max_synth_retries: int = 3
+    # Model revisions participate in cache keys. Defaults are additive: no CLI
+    # flag is needed, so existing command lines keep working unchanged.
+    transcribe_model_version: str = "1"
+    translate_model_version: str = "1"
+    speak_model_version: str = "1"
+    cache_schema_version: str = "v4"
     # Stage-level logical retries; kept independent from transport retries.
     max_transcribe_attempts: int = 2
     max_translate_attempts: int = 2
@@ -198,24 +203,16 @@ class Settings:
     max_text_chars: int = 180
     comma_split_chars: int = 120
     cleanup_max_tokens: int = 3000
-    fit_policy: str = "speedfit-no-overlap"
     max_speed: float = STRETCH_MAX
     # Stretch above this is considered audible (phasey/hollow), so the measured
     # feedback loop condenses the English and retries before accepting it.
     gentle_max_speed: float = 1.12
-    stretch_backend: str = "ffmpeg"
     translation_overrides: Path | None = None
-    # Paragraph-level translation with more surrounding English context.
-    # 'segment' is the original per-segment behavior; 'compare' runs both and
-    # writes a review artifact while using paragraph results for the dub.
-    translation_context: str = "segment"
-    paragraph_max_segments: int = 4
-    paragraph_max_chars: int = 900
-    # Optional English condensation before any translation call. This keeps TTS
-    # speed within budget instead of compressing the synthesized speech.
-    pre_translation_condense: bool = False
+    # Consecutive English segments translated together in one request. The
+    # markers are parsed back to individual segments by translation.py.
+    translation_window_segments: int = 4
+    translation_window_chars: int = 1000
     condense_words_per_second: float = 2.6
-    condense_min_words: int = 10
     segment_silence_threshold_s: float = 0.25
     boundary_padding_s: float = 0.08
     cache_dir: Path | None = None
@@ -238,7 +235,15 @@ class Settings:
         )
         self.cache_dir = Path(self.cache_dir).expanduser().resolve() if self.cache_dir else self.out / ".cache"
         self.work_dir = Path(self.work_dir).expanduser().resolve() if self.work_dir else Path(tempfile.gettempdir()) / "bodhan_dub"
-        self.langs = [lang.strip().lower() for lang in self.langs if lang.strip()]
+        requested = [lang.strip().lower() for lang in self.langs if lang.strip()]
+        # Duplicate codes would make two workers write the same language folder
+        # and collapse the report entry. Keep order, drop duplicates.
+        seen_langs: set[str] = set()
+        self.langs = []
+        for lang in requested:
+            if lang not in seen_langs:
+                seen_langs.add(lang)
+                self.langs.append(lang)
         if not self.langs:
             raise ValueError("No target languages provided")
         unknown = [lang for lang in self.langs if lang not in SUPPORTED_LANGUAGES]
@@ -247,10 +252,11 @@ class Settings:
                 f"Unsupported language code(s): {', '.join(unknown)}. "
                 f"Supported: {', '.join(sorted(SUPPORTED_LANGUAGES))}"
             )
-        if self.style is None:
-            self.style = DEFAULT_STYLE
-        if self.style not in STYLES:
-            raise ValueError(f"Unsupported style {self.style!r}. Choose from: {', '.join(sorted(STYLES))}")
+        if self.style is not None and self.style not in STYLES:
+            raise ValueError(
+                f"Unsupported style {self.style!r}. "
+                f"Choose from: {', '.join(sorted(STYLES))}"
+            )
         if self.voice_gender not in {"female", "male"}:
             raise ValueError(f"Unsupported voice gender {self.voice_gender!r}. Choose from: female, male")
         if self.speaker_backend not in {"pitch", "off"}:
@@ -297,6 +303,10 @@ class Settings:
         self.vad_max_flatness = min(1.0, max(0.0, float(self.vad_max_flatness)))
         self.max_workers = max(1, int(self.max_workers))
         self.max_segment_workers = max(1, int(self.max_segment_workers))
+        self.transcribe_model_version = str(self.transcribe_model_version or "1")
+        self.translate_model_version = str(self.translate_model_version or "1")
+        self.speak_model_version = str(self.speak_model_version or "1")
+        self.cache_schema_version = str(self.cache_schema_version or "v4")
         for field_name in (
             "max_transcribe_retries", "max_translate_retries", "max_synth_retries",
             "max_transcribe_attempts", "max_translate_attempts", "max_synth_attempts",
@@ -317,11 +327,6 @@ class Settings:
         self.max_text_chars = max(20, int(self.max_text_chars))
         self.comma_split_chars = max(20, int(self.comma_split_chars))
         self.cleanup_max_tokens = max(256, int(self.cleanup_max_tokens))
-        if self.fit_policy not in {"stretch", "speedfit-no-overlap", "raw-overlap"}:
-            raise ValueError(
-                f"Unsupported fit policy {self.fit_policy!r}. "
-                "Choose from: stretch, speedfit-no-overlap, raw-overlap"
-            )
         # The assignment fixes the acceptable speed range at 0.85x-1.20x.
         # Clamp here as well as in the fit planner so no CLI value can create a
         # report that claims compliance while emitting a faster segment.
@@ -329,22 +334,11 @@ class Settings:
         self.gentle_max_speed = min(
             self.max_speed, max(1.0, float(self.gentle_max_speed))
         )
-        if self.stretch_backend not in {"ffmpeg", "librosa"}:
-            raise ValueError(
-                f"Unsupported stretch backend {self.stretch_backend!r}. "
-                "Choose from: ffmpeg, librosa"
-            )
-        if self.translation_context not in {"segment", "paragraph", "compare"}:
-            raise ValueError(
-                f"Unsupported translation context {self.translation_context!r}. "
-                "Choose from: segment, paragraph, compare"
-            )
-        self.paragraph_max_segments = max(2, int(self.paragraph_max_segments))
-        self.paragraph_max_chars = max(200, int(self.paragraph_max_chars))
+        self.translation_window_segments = max(1, int(self.translation_window_segments))
+        self.translation_window_chars = max(200, int(self.translation_window_chars))
         self.condense_words_per_second = min(
             6.0, max(1.0, float(self.condense_words_per_second))
         )
-        self.condense_min_words = max(4, int(self.condense_min_words))
         self.segment_silence_threshold_s = max(0.0, float(self.segment_silence_threshold_s))
         self.boundary_padding_s = max(0.0, float(self.boundary_padding_s))
         self.job_id = str(self.job_id or uuid.uuid4().hex[:12])
