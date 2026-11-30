@@ -17,6 +17,7 @@ from bodhan_dub.service import (
     LocalJobStore,
     LocalObjectStore,
     LocalQueue,
+    OidcIntrospectionProvider,
     ServiceConfig,
     ServiceDeps,
     Worker,
@@ -56,6 +57,7 @@ def service(tmp_path):
 
 
 def post_job(service, **overrides):
+    headers = overrides.pop("headers", AUTH)
     payload = {
         "object_key": "inputs/example.mp4",
         "langs": ["hi"],
@@ -65,7 +67,7 @@ def post_job(service, **overrides):
         "settings": {},
     }
     payload.update(overrides)
-    return service.client.post("/api/jobs", json=payload, headers=AUTH)
+    return service.client.post("/api/jobs", json=payload, headers=headers)
 
 
 def worker_for(service, handler, *, max_attempts=2):
@@ -196,6 +198,7 @@ def test_system_exit_is_retried_without_duplicate_outputs(service):
 def test_auth_401_and_per_user_rate_limit(service):
     response = service.client.post("/api/jobs", json={"object_key": "x"})
     assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
 
     service.client.app.state.deps.limiter = InMemoryRateLimiter(
         capacity=1, refill_per_s=0.0
@@ -217,3 +220,94 @@ def test_object_key_path_traversal_is_rejected(service):
 
     with pytest.raises(InvalidObjectKeyError):
         service.objects.put("../escape.bin", b"nope")
+
+
+def test_idempotency_and_job_reads_are_tenant_scoped(service):
+    alice = post_job(service, content_hash="shared-content")
+    bob = post_job(
+        service,
+        content_hash="shared-content",
+        headers={"Authorization": "Bearer key-bob"},
+    )
+    assert alice.status_code == 201
+    assert bob.status_code == 201
+    assert alice.json()["id"] != bob.json()["id"]
+    assert service.queue.depth() == 2
+
+    bob_read = service.client.get(
+        f"/api/jobs/{alice.json()['id']}",
+        headers={"Authorization": "Bearer key-bob"},
+    )
+    assert bob_read.status_code == 404
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self.status_code = 200
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class _FakeSession:
+    def __init__(self, payload):
+        self.payload = payload
+        self.tokens = []
+
+    def post(self, url, **kwargs):
+        self.tokens.append(kwargs["data"]["token"])
+        return _FakeResponse(self.payload)
+
+
+def test_oidc_introspection_validates_claims_and_caches_by_digest():
+    config = ServiceConfig(
+        oidc_introspection_url="https://issuer.example/introspect",
+        oidc_audience="bodhan-dub",
+        oidc_issuer="https://issuer.example",
+        oidc_client_id="service",
+        oidc_client_secret="not-a-real-secret",
+        oidc_scopes_required=("jobs:read", "jobs:write"),
+        oidc_cache_ttl_s=60,
+    )
+    session = _FakeSession({
+        "active": True,
+        "sub": "user|abc123",
+        "tenant": "acme",
+        "scope": "jobs:read jobs:write profile",
+        "aud": ["bodhan-dub", "other"],
+        "iss": "https://issuer.example",
+        "exp": time.time() + 120,
+    })
+    auth = OidcIntrospectionProvider(config, session=session)
+    headers = {"Authorization": "Bearer secret-token-value"}
+
+    context = auth.authenticate(headers)
+    assert context is not None
+    assert context.tenant_id == "acme"
+    assert context.user_id == context.principal
+    assert context.scopes == frozenset({"jobs:read", "jobs:write", "profile"})
+    assert auth.authenticate(headers) == context
+    assert session.tokens == ["secret-token-value"]
+
+    session.payload = {"active": False}
+    assert auth.authenticate({"Authorization": "Bearer another-token"}) is None
+    assert "secret-token-value" not in repr(config)
+    assert "secret-token-value" not in config.redacted()["oidc_client_secret"]
+
+
+def test_scope_enforcement_requires_declared_scopes(service):
+    class FixedAuth:
+        def __init__(self, scopes):
+            self.scopes = frozenset(scopes)
+
+        def authenticate(self, headers):
+            return AuthContext("scoped-user", "tenant-s", "scoped-user", self.scopes)
+
+    auth = FixedAuth({"jobs:read"})
+    service.client.app.state.deps.auth = auth
+    assert post_job(service, content_hash="scope-denied").status_code == 403
+    assert service.client.get("/api/jobs", headers=AUTH).status_code == 200
+
+    auth.scopes = frozenset({"jobs:read", "jobs:write"})
+    assert post_job(service, content_hash="scope-allowed").status_code == 201

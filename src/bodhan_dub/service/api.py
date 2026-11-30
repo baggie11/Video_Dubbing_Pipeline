@@ -28,6 +28,7 @@ from .adapters import (
 )
 from .config import ServiceConfig, log_event
 from .validation import UploadValidationError, validate_metadata
+from .stages import build_stage_tasks
 from .models import (
     TERMINAL_STATUSES,
     InvalidTransitionError,
@@ -98,8 +99,19 @@ def create_app(
         context = deps.auth.authenticate(dict(request.headers))
         if context is None:
             log_event(_logger, "auth_denied", trace_id=getattr(request.state, "trace_id", ""))
-            raise HTTPException(status_code=401, detail="unauthorized")
+            raise HTTPException(
+                status_code=401,
+                detail="unauthorized",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return context
+
+    def require_scope(auth: AuthContext, scope: str) -> None:
+        # Empty scopes are the documented dev-key compatibility mode. Real OIDC
+        # providers always return a scope set, which is enforced here.
+        if auth.scopes and scope not in auth.scopes:
+            log_event(_logger, "scope_denied", principal=auth.principal, required_scope=scope)
+            raise HTTPException(status_code=403, detail="insufficient scope")
 
     @app.middleware("http")
     async def context_and_security(request: Request, call_next: Any) -> Any:
@@ -193,6 +205,7 @@ def create_app(
         payload: dict[str, Any] = Body(...),
         auth: AuthContext = Depends(current_auth),
     ) -> dict[str, Any]:
+        require_scope(auth, "jobs:write")
         if not deps.limiter.allow(auth.principal):
             return _retry_response("rate limit exceeded", deps.limiter.retry_after(auth.principal))
         key = str(payload.get("key") or f"uploads/{uuid.uuid4().hex}")
@@ -213,6 +226,7 @@ def create_app(
         payload: dict[str, Any] = Body(...),
         auth: AuthContext = Depends(current_auth),
     ) -> JSONResponse:
+        require_scope(auth, "jobs:write")
         if not deps.limiter.allow(auth.principal):
             return _retry_response("rate limit exceeded", deps.limiter.retry_after(auth.principal))
 
@@ -242,7 +256,9 @@ def create_app(
         content_hash = str(payload.get("content_hash") or head.get("etag") or key)
         config_hash = str(payload.get("config_hash") or _digest({"langs": langs, "settings": settings}))
         model_version = str(payload.get("model_version") or deps.config.default_model_version)
-        idem_key = f"{content_hash}|{config_hash}|{model_version}"
+        idem_key = (
+            f"{auth.tenant_id}|{auth.user_id}|{content_hash}|{config_hash}|{model_version}"
+        )
 
         now = time.time()
         job = Job(
@@ -270,6 +286,10 @@ def create_app(
         if claimed != job.id:
             existing = deps.store.get(claimed)
             if existing is not None:
+                if (existing.tenant_id, str(existing.user_id)) != (
+                    auth.tenant_id, str(auth.user_id)
+                ):
+                    raise HTTPException(status_code=404, detail="job not found")
                 log_event(_logger, "job_idempotent_hit", trace_id=trace(request),
                           job_id=existing.id, stage=existing.stage)
                 return JSONResponse(status_code=200, content=job_payload(existing))
@@ -282,17 +302,24 @@ def create_app(
         job.queue_position = depth + 1
         job.eta_s = round(max(0, depth) * deps.config.eta_per_job_s, 3)
         deps.store.create(job)
-        task = Task(
-            job_id=job.id,
-            kind=TaskKind.PIPELINE,
-            profile="cpu",
-            status=TaskStatus.QUEUED,
-            payload={"job_id": job.id, "input_key": key, "langs": langs, "settings": dict(settings)},
-            created_at=now,
-            updated_at=now,
-            available_at=now,
-        )
-        deps.queue.enqueue(task)
+        if str(settings.get("execution_mode", "pipeline")).lower() == "stages":
+            tasks = build_stage_tasks(job, settings, now=now)
+        else:
+            tasks = [Task(
+                job_id=job.id,
+                kind=TaskKind.PIPELINE,
+                profile="cpu",
+                status=TaskStatus.QUEUED,
+                payload={
+                    "job_id": job.id, "input_key": key,
+                    "langs": langs, "settings": dict(settings),
+                },
+                created_at=now,
+                updated_at=now,
+                available_at=now,
+            )]
+        for task in tasks:
+            deps.queue.enqueue(task)
         deps.store.append_event(JobEvent(
             job_id=job.id,
             type="queued",
@@ -311,6 +338,7 @@ def create_app(
         limit: int = Query(default=50, ge=1, le=100),
         auth: AuthContext = Depends(current_auth),
     ) -> dict[str, Any]:
+        require_scope(auth, "jobs:read")
         jobs, next_cursor = deps.store.list(
             cursor, limit, tenant_id=auth.tenant_id, user_id=str(auth.user_id)
         )
@@ -324,6 +352,7 @@ def create_app(
         job_id: str,
         auth: AuthContext = Depends(current_auth),
     ) -> dict[str, Any]:
+        require_scope(auth, "jobs:read")
         job = owned_job(job_id, auth)
         log_event(_logger, "job_read", trace_id=trace(request), job_id=job.id, stage=job.stage)
         return job_payload(job, refresh=True)
@@ -334,6 +363,7 @@ def create_app(
         job_id: str,
         auth: AuthContext = Depends(current_auth),
     ) -> dict[str, Any]:
+        require_scope(auth, "jobs:write")
         job = owned_job(job_id, auth)
         if job.status in TERMINAL_STATUSES:
             return job_payload(job)
@@ -355,6 +385,7 @@ def create_app(
         job_id: str,
         auth: AuthContext = Depends(current_auth),
     ) -> Any:
+        require_scope(auth, "jobs:read")
         job = owned_job(job_id, auth)
         events = deps.store.events(job.id)
         wants_stream = (
@@ -390,6 +421,7 @@ def create_app(
         job_id: str,
         auth: AuthContext = Depends(current_auth),
     ) -> dict[str, Any]:
+        require_scope(auth, "jobs:read")
         job = owned_job(job_id, auth)
         downloads: list[dict[str, Any]] = []
         for name, key in job.artifacts.items():

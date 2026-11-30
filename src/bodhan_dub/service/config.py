@@ -17,6 +17,7 @@ __all__ = ["ServiceConfig", "log_event"]
 _SENSITIVE_KEYS = frozenset({
     "api_key", "api_keys", "authorization", "cf_shim_token", "token",
     "secret", "secrets", "password", "headers", "payload", "body",
+    "oidc_client_secret",
 })
 
 
@@ -49,6 +50,14 @@ class ServiceConfig:
     cf_shim_token: str = field(default="", repr=False)
     oidc_introspection_url: str = ""
     oidc_audience: str = ""
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = field(default="", repr=False)
+    oidc_scopes_required: tuple[str, ...] = field(default_factory=tuple)
+    oidc_cache_ttl_s: float = 60.0
+    oidc_clock_skew_s: float = 30.0
+    oidc_tenant_claim: str = "tenant"
+    oidc_user_claim: str = "sub"
     api_keys: tuple[str, ...] = field(default_factory=tuple, repr=False)
     max_queue_depth: int = 100
     per_user_concurrency: int = 2
@@ -83,6 +92,8 @@ class ServiceConfig:
         self.temp_max_bytes = max(1024, int(self.temp_max_bytes))
         self.worker_max_attempts = max(1, int(self.worker_max_attempts))
         self.shim_timeout_s = max(0.1, float(self.shim_timeout_s))
+        self.oidc_cache_ttl_s = max(0.0, float(self.oidc_cache_ttl_s))
+        self.oidc_clock_skew_s = max(0.0, float(self.oidc_clock_skew_s))
         self.upload_url_ttl_s = max(30, int(self.upload_url_ttl_s))
         self.download_url_ttl_s = max(30, int(self.download_url_ttl_s))
         self.lease_s = max(1.0, float(self.lease_s))
@@ -104,11 +115,21 @@ class ServiceConfig:
         """Build configuration from process environment variables."""
         raw_keys = os.environ.get("API_KEYS", "")
         api_keys = tuple(key.strip() for key in raw_keys.split(",") if key.strip())
+        raw_scopes = os.environ.get("OIDC_SCOPES_REQUIRED", "")
+        required_scopes = tuple(scope.strip() for scope in raw_scopes.split(",") if scope.strip())
         return cls(
             cf_shim_url=os.environ.get("CF_SHIM_URL", ""),
             cf_shim_token=os.environ.get("CF_SHIM_TOKEN", ""),
             oidc_introspection_url=os.environ.get("OIDC_INTROSPECTION_URL", ""),
             oidc_audience=os.environ.get("OIDC_AUDIENCE", ""),
+            oidc_issuer=os.environ.get("OIDC_ISSUER", ""),
+            oidc_client_id=os.environ.get("OIDC_CLIENT_ID", ""),
+            oidc_client_secret=os.environ.get("OIDC_CLIENT_SECRET", ""),
+            oidc_scopes_required=required_scopes,
+            oidc_cache_ttl_s=float(os.environ.get("OIDC_CACHE_TTL_S", "60")),
+            oidc_clock_skew_s=float(os.environ.get("OIDC_CLOCK_SKEW_S", "30")),
+            oidc_tenant_claim=os.environ.get("OIDC_TENANT_CLAIM", "tenant"),
+            oidc_user_claim=os.environ.get("OIDC_USER_CLAIM", "sub"),
             api_keys=api_keys,
             max_queue_depth=int(os.environ.get("MAX_QUEUE_DEPTH", "100")),
             per_user_concurrency=int(os.environ.get("PER_USER_CONCURRENCY", "2")),
