@@ -296,9 +296,7 @@ postgres     jobs, events, idempotency, rate limits
 b2           inputs, intermediates, outputs (direct S3-compatible API)
 ```
 
-No Kubernetes and no AWS/S3 billing account are required. The Cloudflare Worker
-under [`deploy/cloudflare`](deploy/cloudflare) and the R2 adapter are
-**reference code only** and are not used by this stack.
+No Kubernetes and no AWS/S3 billing account are required.
 
 Setup:
 
@@ -320,8 +318,7 @@ Required object-storage settings:
 | `B2_BUCKET_NAME` | Bucket holding inputs, intermediates, and outputs |
 
 `B2_ENDPOINT_URL` can override the endpoint derived from `B2_REGION`
-(`https://s3.<region>.backblazeb2.com`). `CF_SHIM_URL` and `CF_SHIM_TOKEN` are
-not required by this stack.
+(`https://s3.<region>.backblazeb2.com`).
 
 Create the application key with Read & Write access scoped to the artifact
 bucket only. Because browser uploads go directly to a presigned B2 URL,
@@ -501,23 +498,13 @@ Service modules live under `src/bodhan_dub/service/`:
 | `models.py` | Job/task/event models and status transitions. |
 | `local.py` | Local dev adapters (filesystem object store, local job store/queue, dev auth/rate limit). |
 | `b2.py` | Backblaze B2 S3-compatible `ObjectStore` (production small-deploy storage). |
-| `r2.py` | Cloudflare R2 `ObjectStore` (reference). |
-| `cloudflare.py` | Cloudflare shim object-store adapter (reference). |
-| `postgres.py` | Postgres-backed job/event/idempotency/rate-limit store. |
+| `postgres.py` | Postgres-backed job/event/idempotency/rate-limit store and Basic users. |
 | `rabbitmq.py` | RabbitMQ-backed durable task queue. |
 | `small.py` | Small-deploy wiring/entrypoints (`bodhan-dub-api`, `bodhan-dub-worker`). |
 | `worker.py` | Worker loop, leases/cancellation, pipeline/stage task handlers. |
 | `stages.py` | Staged execution task graph/handlers (`source_prep`/`source_asr`/`language`/`finalize`). |
 | `validation.py` | Upload/media validation (magic bytes, ffprobe checks). |
 | `users.py` | Basic-auth user management CLI (PBKDF2 password hashes in Postgres). |
-| `worker.py` | Task handlers, leases, retries, checkpointing. |
-| `stages.py` | Optional CPU/API stage DAG. |
-| `b2.py` | Direct Backblaze B2 adapter using the S3-compatible API (prod). |
-| `r2.py` | Reference Cloudflare R2 adapter; not used by `deploy/small`. |
-| `cloudflare.py` | Reference Worker-shim adapters; not used by `deploy/small`. |
-| `postgres.py`, `rabbitmq.py` | Durable jobs/events/idempotency/rate limits, Basic users, task delivery. |
-| `auth.py`, `users.py`, `validation.py`, `config.py` | Basic/OIDC auth, user CLI, untrusted-upload checks, safe configuration. |
-| `small.py` | `api` and `worker --profile cpu|api` entrypoints. |
 
 ## Outputs
 
@@ -559,8 +546,8 @@ python tools/eval_gates.py --self-test
 docker compose -f deploy/small/docker-compose.yml config --quiet
 ```
 
-The offline suite uses fake Bodhan clients and a fake R2 client; no API keys,
-live broker, or provider spend are required. It covers window translation and
+The offline suite uses fake Bodhan clients and a fake B2/S3 client; no API
+keys, live broker, or provider spend are required. It covers window translation and
 fallback, generic script validation, timing fit, English rewrite safety,
 segmentation, sync, audio mixing, resume, quality gates, backpressure, and
 end-to-end orchestration.
@@ -573,18 +560,12 @@ end-to-end orchestration.
 - [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md) — numbered decisions.
 - [`docs/adr/`](docs/adr/) — architecture decision records.
 - [`deploy/small/README.md`](deploy/small/README.md) — single-host deployment.
-- [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md) — reference Worker shim only.
-
-The reference Cloudflare deployment remains described in
-[`docs/adr/0009-cloudflare-reference-deployment.md`](docs/adr/0009-cloudflare-reference-deployment.md)
-and [`docs/adr/0015-cloudflare-shim-implementation.md`](docs/adr/0015-cloudflare-shim-implementation.md).
-The single-host path uses direct B2 instead; see
-[`docs/adr/0016-small-deployment-rabbitmq-postgres-r2.md`](docs/adr/0016-small-deployment-rabbitmq-postgres-r2.md),
-[`docs/adr/0017-direct-r2-object-store.md`](docs/adr/0017-direct-r2-object-store.md)
-(historical), and
-[`docs/adr/0018-backblaze-b2-object-store.md`](docs/adr/0018-backblaze-b2-object-store.md).
-Per-user Basic auth and the removal of tenant IDs are in
-[`docs/adr/0019-local-basic-auth-and-per-user-jobs.md`](docs/adr/0019-local-basic-auth-and-per-user-jobs.md).
+- [`docs/adr/0016-small-deployment-rabbitmq-postgres.md`](docs/adr/0016-small-deployment-rabbitmq-postgres.md)
+  — RabbitMQ/Postgres topology.
+- [`docs/adr/0018-backblaze-b2-object-store.md`](docs/adr/0018-backblaze-b2-object-store.md)
+  — Backblaze B2 object storage.
+- [`docs/adr/0019-local-basic-auth-and-per-user-jobs.md`](docs/adr/0019-local-basic-auth-and-per-user-jobs.md)
+  — per-user Basic auth.
 
 ## Limitations
 

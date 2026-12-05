@@ -347,4 +347,4 @@ Additional decisions:
 
 Resolved decision:
 
-- The user selected **Cloudflare** as the concrete reference platform. The reference deployment will use Cloudflare Containers for FFmpeg/API workers, Cloudflare Queues for at-least-once managed delivery plus DLQ, R2 for uploads/intermediates/outputs with presigned URLs, and Durable Objects for serialized job-state coordination. Provider-specific code remains behind interfaces so another cloud can be substituted.
+- Provider-specific code remains behind interfaces so deployment infrastructure can be substituted without changing the pipeline.

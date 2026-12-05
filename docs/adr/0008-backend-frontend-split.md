@@ -11,7 +11,7 @@ Accepted — 2026-11-30.
 - Add a separate React + Vite frontend as a build-time project. It consumes the backend HTTP API through a single API client; it does not contain pipeline logic or provider credentials.
 - Remove the inline HTML page from the production path. No Streamlit migration is performed because no Streamlit code exists in this snapshot.
 - Keep `python -m bodhan_dub --web --host ... --port ...` as a compatibility shim. It starts the local backend and serves the built frontend when present; it must parse without the otherwise-required `--input`, `--langs`, and `--out` flags (audit P1-8).
-- Backend code uses storage, queue, job-state, and provider client interfaces (ADR-0002/0009). The frontend depends only on the HTTP contract.
+- Backend code uses storage, queue, job-state, and provider client interfaces (ADR-0002/0016/0018). The frontend depends only on the HTTP contract.
 
 ## Consequences
 - Two build pipelines: Python package and static frontend bundle.

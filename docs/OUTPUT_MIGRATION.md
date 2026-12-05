@@ -65,7 +65,7 @@ All v1 fields remain with the same names and meaning. `segments.<lang>.json` and
 1. Keep existing `out/` directories and artifacts in place; filenames do not change.
 2. Deploy the v2 reader/writer. New runs write `output_version: 2` into `report.json`.
 3. Archive or delete `.cache` v3 entries before the first production v2 run; plan for a cold cache.
-4. Store Bodhan/LLM credentials in Cloudflare secrets and confirm key ids, not secret values, appear in cache metadata (ADR-0009).
+4. Store Bodhan/LLM credentials in the deployment secret store and confirm key ids, not secret values, appear in cache metadata (ADR-0004).
 5. Update job automation to inspect `quality_gates`, `degradation`, and the three CLI exit outcomes (`0`, `2`, `1`).
 6. Retain v1 artifacts for rollback; v2 readers can still read them.
 

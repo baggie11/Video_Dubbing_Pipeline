@@ -1,21 +1,29 @@
 # ADR-0018: Backblaze B2 object storage for the small deployment
 
 ## Status
-Accepted — 2026-12-01. Supersedes ADR-0017 for `deploy/small`. The RabbitMQ and Postgres decisions in ADR-0016 remain in force. The R2 adapter and the Cloudflare Worker shim remain reference code and are not used by the small deployment.
+Accepted — 2026-12-01. The RabbitMQ and Postgres decisions in ADR-0016 remain
+in force. B2 is the only object store used by the small deployment.
 
 ## Context
-The user wants Backblaze B2 as the production object store instead of Cloudflare R2. B2 exposes an S3-compatible API, so the existing `ObjectStore` protocol in `service/adapters.py` can be implemented without changing the API, worker, validation, quality gates, or output schema.
+The user wants Backblaze B2 as the production object store. B2 exposes an
+S3-compatible API, so the existing `ObjectStore` protocol in
+`service/adapters.py` can be implemented without changing the API, worker,
+validation, quality gates, or output schema.
 
 Constraints carried forward:
 
-- Uploads remain untrusted; MIME sniffing in the API and `ffprobe` in the worker stay in Python.
+- Uploads remain untrusted; MIME sniffing in the API and `ffprobe` in the worker
+  stay in Python.
 - Quality must never be silently downgraded for long inputs.
 - The CLI and local `--web` paths keep local adapters.
-- New Python dependencies require an ADR (ADR-0010). This change adds none: `boto3==1.37.0` is already pinned by ADR-0017 and imported lazily.
+- New Python dependencies require an ADR (ADR-0010). This change adds none:
+  `boto3==1.37.0` is already pinned and imported lazily.
 - Unit tests must not require live object storage, a broker, or provider spend.
 
 ## Decision
-Use `B2ObjectStore` in `src/bodhan_dub/service/b2.py` as the production `ObjectStore` implementation. It uses the S3-compatible API with `s3v4` signatures and path-style addressing:
+Use `B2ObjectStore` in `src/bodhan_dub/service/b2.py` as the production
+`ObjectStore` implementation. It uses the S3-compatible API with `s3v4`
+signatures and path-style addressing:
 
 - `presigned_upload` -> `generate_presigned_url("put_object", ...)`
 - `presigned_download` -> `generate_presigned_url("get_object", ...)`
@@ -36,25 +44,19 @@ B2_ENDPOINT_URL    # optional; defaults to https://s3.<region>.backblazeb2.com
 JSON log events. `build_service_deps()` in `service/small.py` constructs
 `B2ObjectStore` and requires the four mandatory `B2_*` variables.
 
-`R2ObjectStore`, `CloudflareObjectStore`, and `deploy/cloudflare/` are kept as
-reference implementations of the same boundary. They are not part of the
-small-deployment runtime.
-
 ## Alternatives rejected
 
-- **Keep R2**: the user explicitly wants B2 as the production store.
 - **Native B2 SDK (`b2sdk`)**: would add a new dependency and a second storage
   contract while the S3-compatible API already covers every required operation.
 - **Proxy uploads/downloads through FastAPI**: large media bytes would flow
   through the API process and defeat the presigned-URL design.
 - **Hand-written SigV4 signer**: custom crypto-adjacent code with more
   maintenance risk than the pinned official SDK.
-- **Delete `r2.py` / `deploy/cloudflare/`**: they remain useful reference
-  implementations and cost nothing at runtime.
+- **Proxy bytes through an intermediary service**: adds a runtime dependency
+  for bytes that B2 already stores directly.
 
 ## Consequences
 
-- No Cloudflare account ID or R2 token is needed for the small deployment.
 - Operators create one B2 bucket and one bucket-scoped Read & Write application
   key. The key ID maps to the S3 access key ID and the application key to the
   S3 secret access key.
@@ -66,7 +68,7 @@ small-deployment runtime.
 - The `ObjectStore` contract and signed-URL descriptor shape are unchanged, so
   API and worker code other than `build_service_deps()` is untouched.
 - Offline tests inject a fake S3 client; no live B2 account is contacted by
-  `pytest`. The R2 test module now only covers the reference adapter.
+  `pytest`.
 
 ## Verification
 

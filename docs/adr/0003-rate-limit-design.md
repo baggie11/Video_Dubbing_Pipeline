@@ -7,8 +7,8 @@ Accepted — 2026-11-30.
 `docs/audit.md` §3.1/§5 records a single per-process semaphore, retry budgets that multiply across layers, `Retry-After` truncated at 30 s, and no token bucket, per-key budget, circuit breaker, bulkhead, or backpressure. Public deployment needs shared limits and predictable failure.
 
 ## Decision
-- Token buckets are scoped per `(api, credential/key id)` and shared across workers through job-state coordination (ADR-0009) for the service; single-process CLI runs may use a local bucket. A token is consumed on each cache-miss paid call; cache hits consume none.
-- Budgets are configurable per API/key: refill rate, burst, daily quota, and concurrent in-flight calls. Key ids are opaque identifiers; secrets stay in Cloudflare secrets (ADR-0009).
+- Token buckets are scoped per `(api, credential/key id)` and shared across workers through Postgres-backed job-state coordination (ADR-0016) for the service; single-process CLI runs may use a local bucket. A token is consumed on each cache-miss paid call; cache hits consume none.
+- Budgets are configurable per API/key: refill rate, burst, daily quota, and concurrent in-flight calls. Key ids are opaque identifiers; secrets stay in the deployment secret store.
 - Honor `Retry-After` numerically or as HTTP-date in full. Do not cap it at 30 s. If the wait exceeds the job deadline, requeue with a visible state or fail explicitly; never shorten the wait to meet a latency target.
 - Circuit breaker per `(api, key id)`: closed → open on a configured failure/429/5xx threshold, open → half-open after a cooldown, half-open → closed after successful probes. Open state short-circuits new calls into queue wait or explicit failure with a reason.
 - Bulkheads separate CPU work (FFmpeg, audio mix) from API work and from per-tenant concurrency. Pools and their queues are bounded; nested unbounded thread creation is prohibited.

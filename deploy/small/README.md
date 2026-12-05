@@ -16,10 +16,9 @@ replica counts, not a cluster scheduler.
 
 ## What is not included
 
-- No Cloudflare or Backblaze resource is created by this repository. Create a B2
-  bucket and an application key yourself; this stack talks to B2 through its
-  S3-compatible API. `deploy/cloudflare/` and `service/r2.py` remain reference
-  implementations and are not required here.
+- No Backblaze resource is created by this repository. Create a B2 bucket and an
+  application key yourself; this stack talks to B2 through its S3-compatible
+  API.
 - No real credentials are stored here. Fill `.env` locally from the root
   `.env.example`.
 - No provider spend is incurred by starting the stack. Jobs still require real
@@ -81,8 +80,7 @@ header is deliberately not sent to external presigned URLs.
 | `BODHAN_*`, `LLM_*` | Model credentials used by workers |
 
 `B2_ENDPOINT_URL` can override the endpoint derived from `B2_REGION`
-(`https://s3.<region>.backblazeb2.com`). `CF_SHIM_URL` and `CF_SHIM_TOKEN` are
-not used by this deployment.
+(`https://s3.<region>.backblazeb2.com`).
 
 ## Authentication
 
@@ -174,5 +172,5 @@ finish a long task at its last checkpoint before `down`.
 - Back up Postgres; RabbitMQ queues can be rebuilt from job/task records.
 - Do not expose RabbitMQ or Postgres ports publicly. Only API port 8000 is
   published by default.
-- For public HTTPS, put a reverse proxy or Cloudflare Tunnel in front of the
-  API rather than exposing plain HTTP directly.
+- For public HTTPS, put a TLS-terminating reverse proxy in front of the API
+  rather than exposing plain HTTP directly.

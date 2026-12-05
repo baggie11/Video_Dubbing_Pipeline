@@ -17,7 +17,7 @@ Accepted — 2026-11-30.
 - Python install and offline test setup remain small and reproducible.
 - Frontend and deployment tools have separate lockfiles and CI checks.
 - Justification overhead slows ad-hoc additions but prevents hidden supply-chain growth.
-- Cloudflare adapters use documented HTTP APIs rather than a provider SDK in Phase 2.
+- Deployment adapters use documented HTTP APIs or pinned SDKs only where justified.
 
 ## Alternatives
 - Add a cloud SDK and queue client library: rejected for Phase 2; unnecessary runtime weight.

@@ -116,7 +116,7 @@ nothing here depends on a particular video, subject or demo language.
   must never be able to read or reuse another tenant's job.
 - **Rejected alternative:** local JWT verification, which would add a
   cryptography dependency and algorithm-confusion surface.
-- **Superseded by D22:** the small deployment now uses local Postgres-backed
+- **Superseded by D19:** the small deployment now uses local Postgres-backed
   Basic auth and has no tenant layer. OIDC remains an optional fallback.
 
 ## D15 — Long videos use bounded, quality-equivalent processing
@@ -146,59 +146,24 @@ nothing here depends on a particular video, subject or demo language.
 - **Consequence:** numeric CER lives in the harness; the runtime report keeps
   its QA-coverage gate.
 
-## D18 — Cloudflare shim is reference code, not a deployment
-
-- **Decision:** ship a typed Worker implementing the existing Python adapter
-  contract, with placeholder bindings and a deploy guard.
-- **Why:** the adapter boundary stays cloud-agnostic while giving operators a
-  concrete reference they can review and deploy.
-- **Consequence:** no live Cloudflare resource, account ID or secret is created
-  by this repository; production deployment remains user-driven.
-
-## D19 — Small deployment uses RabbitMQ, Postgres and R2
+## D18 — Small deployment uses RabbitMQ, Postgres and B2
 
 - **Decision:** ship a single-host Compose stack (`deploy/small`) with FastAPI,
   CPU/API workers, RabbitMQ for tasks, Postgres for job/rate-limit state, and
-  Cloudflare R2 for artifacts. Kubernetes is deferred. The original shim-based
-  object path is superseded by D20.
+  Backblaze B2 for artifacts. Kubernetes is deferred.
 - **Why:** the user wants durable scaling without AWS billing setup or the
-  operational cost of a cluster. R2 is already available as object storage.
-- **Consequence:** two new pinned dependencies (`pika`, `psycopg[binary]`) are
-  justified in ADR-0016 and imported lazily; unit tests use SQLite and a fake
-  broker, never live infrastructure.
+  operational cost of a cluster. B2 provides S3-compatible object storage, so
+  the `ObjectStore` boundary, validation, workers and output schema stay
+  unchanged.
+- **Consequence:** pinned dependencies (`pika`, `psycopg[binary]`,
+  `boto3==1.37.0`) are imported lazily; unit tests use SQLite and fake clients,
+  never live infrastructure. `ServiceConfig` exposes `b2_*` fields (secrets
+  excluded from `repr` and redacted in logs), and `build_service_deps()`
+  requires the four `B2_*` variables. Operators must create a bucket-scoped
+  application key and configure B2 bucket CORS for the UI origin. See
+  ADR-0016 and ADR-0018.
 
-## D20 — Small deployment uses direct R2, not a Worker
-
-- **Decision:** replace `CloudflareObjectStore` with `R2ObjectStore` in
-  `deploy/small`, configured by `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
-  `R2_SECRET_ACCESS_KEY` and `R2_BUCKET_NAME`. Keep the typed Worker shim as
-  reference code only.
-- **Why:** the user uses R2 purely as object storage and does not intend to run
-  a Worker. R2's S3-compatible API already provides presigned uploads and
-  downloads behind the unchanged `ObjectStore` interface.
-- **Consequence:** `boto3==1.37.0` is added as a pinned, lazily imported
-  dependency with justification in ADR-0017. `CF_SHIM_URL`/`CF_SHIM_TOKEN` are
-  no longer required by the small deployment. Browser uploads omit the API
-  bearer token on external presigned URLs, and bucket CORS is an operator
-  requirement.
-
-## D21 — Small deployment replaces R2 with Backblaze B2
-
-- **Decision:** switch `deploy/small` from `R2ObjectStore` to
-  `B2ObjectStore`, configured by `B2_REGION`, `B2_KEY_ID`,
-  `B2_APPLICATION_KEY` and `B2_BUCKET_NAME`. Keep `r2.py` and
-  `deploy/cloudflare/` as reference implementations only. D20 is superseded
-  for the small deployment.
-- **Why:** the user wants Backblaze B2 as the production object store. B2 has
-  an S3-compatible API, so the `ObjectStore` boundary, validation, workers and
-  output schema stay unchanged and `boto3==1.37.0` remains the only SDK.
-- **Consequence:** no Cloudflare account ID or R2 token is needed in
-  production. `ServiceConfig` exposes `b2_*` fields (secrets excluded from
-  `repr` and redacted in logs), and `build_service_deps()` requires the four
-  `B2_*` variables. Operators must create a bucket-scoped application key and
-  configure B2 bucket CORS for the UI origin. See ADR-0018.
-
-## D22 — Local Basic auth and per-user jobs
+## D19 — Local Basic auth and per-user jobs
 
 - **Decision:** the small deployment uses HTTP Basic auth backed by an
   `auth_users` table in the existing local Postgres. Passwords are stored as
