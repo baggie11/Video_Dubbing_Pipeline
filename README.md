@@ -1,9 +1,6 @@
 <div align="center">
-  <h1>YOUR PROJECT NAME</h1>
+  <h1>Dubora - Video Dubbing Platform</h1>
 </div>
-
-<hr>
-
 
 A production-oriented recipe that dubs an English video into any supported
 Indic-Speak target language using **Bodhan models** for speech recognition,
