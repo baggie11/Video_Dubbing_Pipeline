@@ -114,7 +114,7 @@ Each `cloudflare.py` adapter call and its shim route:
 | `CloudflareJobStore.get` | `GET /jobs/{id}` | 200 / 404 |
 | `CloudflareJobStore.update` | `PATCH /jobs/{id}` | 200 |
 | `CloudflareJobStore.transition` | `POST /jobs/{id}/transition` | 200 / 409 |
-| `CloudflareJobStore.list` | `GET /jobs?cursor&limit&tenant_id&user_id` | 200 with `jobs`, `next_cursor` |
+| `CloudflareJobStore.list` | `GET /jobs?cursor&limit&user_id` | 200 with `jobs`, `next_cursor` |
 | `CloudflareJobStore.append_event` | `POST /jobs/{id}/events` | 201 |
 | `CloudflareJobStore.events` | `GET /jobs/{id}/events` | 200 |
 | `CloudflareJobStore.claim_idempotent` | `POST /idempotency/claim` | 200 |

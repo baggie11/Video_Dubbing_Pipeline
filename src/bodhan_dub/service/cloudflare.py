@@ -13,7 +13,7 @@ Shim contract (all paths are relative to ``CF_SHIM_URL``)::
     PUT  /objects/{key}              raw bytes (atomic replace in the shim)
     GET  /objects/{key}              raw bytes
     DELETE /objects/{key}
-    GET  /jobs?cursor&limit&tenant_id&user_id
+    GET  /jobs?cursor&limit&user_id
     POST /jobs                       job JSON
     GET  /jobs/{id}
     PATCH /jobs/{id}                 partial job JSON
@@ -243,14 +243,11 @@ class CloudflareJobStore(_ShimClient):
         cursor: str | None = None,
         limit: int = 50,
         *,
-        tenant_id: str | None = None,
         user_id: str | None = None,
     ) -> tuple[list[Job], str | None]:
         params: dict[str, Any] = {"limit": limit}
         if cursor:
             params["cursor"] = cursor
-        if tenant_id is not None:
-            params["tenant_id"] = tenant_id
         if user_id is not None:
             params["user_id"] = user_id
         result = self._json("GET", "/jobs", params=params)

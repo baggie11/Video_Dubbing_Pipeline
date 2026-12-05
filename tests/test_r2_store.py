@@ -1,4 +1,8 @@
-"""Offline tests for direct R2 object storage (no boto3, no network)."""
+"""Offline tests for the reference R2 adapter (no boto3, no network).
+
+The small deployment uses B2 (see ``test_b2_store.py``); this adapter is kept
+as a reference implementation of the ``ObjectStore`` boundary.
+"""
 
 from __future__ import annotations
 
@@ -11,9 +15,7 @@ from bodhan_dub.service import (
     ObjectStore,
     R2ObjectStore,
     R2StorageError,
-    ServiceConfig,
 )
-from bodhan_dub.service.small import build_service_deps
 
 
 class _FakeClientError(Exception):
@@ -189,33 +191,3 @@ def test_invalid_object_key_is_rejected_before_s3_calls() -> None:
     with pytest.raises(InvalidObjectKeyError):
         store.presigned_upload("../escape.mp4")
     assert client.calls == []
-
-
-def test_config_reads_and_redacts_direct_r2_credentials(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: object
-) -> None:
-    monkeypatch.setenv("TEMP_ROOT", str(tmp_path))
-    monkeypatch.setenv("R2_ACCOUNT_ID", "account-123")
-    monkeypatch.setenv("R2_ACCESS_KEY_ID", "r2-access-visible")
-    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "r2-secret-visible")
-    monkeypatch.setenv("R2_BUCKET_NAME", "bodhan-artifacts")
-    monkeypatch.setenv("R2_REGION", "auto")
-
-    config = ServiceConfig.from_env()
-    redacted = config.redacted()
-
-    assert config.r2_account_id == "account-123"
-    assert config.r2_bucket_name == "bodhan-artifacts"
-    assert config.r2_region == "auto"
-    assert redacted["r2_access_key_id"] == "***"
-    assert redacted["r2_secret_access_key"] == "***"
-    assert "r2-access-visible" not in repr(config)
-    assert "r2-secret-visible" not in repr(config)
-
-
-def test_build_service_deps_requires_direct_r2(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("POSTGRES_DSN", "postgresql://user:pass@localhost/bodhan")
-    monkeypatch.setenv("RABBITMQ_URL", "amqp://localhost/")
-
-    with pytest.raises(RuntimeError, match="R2_ACCOUNT_ID is required"):
-        build_service_deps(ServiceConfig())

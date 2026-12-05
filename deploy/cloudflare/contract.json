@@ -24,7 +24,7 @@
     { "path": "/objects/{key}/head", "methods": { "GET": [200] } },
     { "path": "/objects/{key}/peek", "methods": { "GET": [200] }, "query": ["n"] },
     { "path": "/objects/{key}", "methods": { "PUT": [200, 413], "GET": [200], "DELETE": [200] } },
-    { "path": "/jobs", "methods": { "GET": [200], "POST": [201] }, "query": ["cursor", "limit", "tenant_id", "user_id"] },
+    { "path": "/jobs", "methods": { "GET": [200], "POST": [201] }, "query": ["cursor", "limit", "user_id"] },
     { "path": "/jobs/{id}", "methods": { "GET": [200, 404], "PATCH": [200, 404] } },
     { "path": "/jobs/{id}/transition", "methods": { "POST": [200, 404, 409] } },
     { "path": "/jobs/{id}/events", "methods": { "GET": [200], "POST": [201] } },

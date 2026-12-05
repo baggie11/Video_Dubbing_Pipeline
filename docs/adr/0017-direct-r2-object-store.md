@@ -1,7 +1,7 @@
 # ADR-0017: Direct R2 object storage for the small deployment
 
 ## Status
-Accepted — 2026-11-30. Supersedes the shim-based object-storage choice in ADR-0016 for `deploy/small`. The RabbitMQ/Postgres decisions in ADR-0016 remain in force, and the Worker shim remains reference code under `deploy/cloudflare/`.
+Superseded for `deploy/small` by ADR-0018 (Backblaze B2) — 2026-12-01. Accepted 2026-11-30. Superseded the shim-based object-storage choice in ADR-0016. The RabbitMQ/Postgres decisions in ADR-0016 remain in force; the R2 adapter and the Worker shim remain reference code under `src/bodhan_dub/service/r2.py` and `deploy/cloudflare/`.
 
 ## Context
 The user uses Cloudflare R2 purely as object storage and does not intend to deploy a Cloudflare Worker. ADR-0016 wired the small deployment to `CloudflareObjectStore`, which talks to the typed Worker shim from ADR-0015. That makes `CF_SHIM_URL` and `CF_SHIM_TOKEN` production requirements even though R2 has a native S3-compatible endpoint.
