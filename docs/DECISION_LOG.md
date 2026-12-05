@@ -107,7 +107,7 @@ nothing here depends on a particular video, subject or demo language.
 - **Consequence:** opt-in degraded modes are explicit in `degradation` and are
   reflected in gates; they are not counted as a pass.
 
-## D14 — Production authentication and tenant isolation
+## D14 — Production authentication, scopes and tenant isolation (historical)
 
 - **Decision:** use RFC 7662 introspection over the existing `requests`
   dependency, enforce `jobs:read` / `jobs:write` scopes, hash cached tokens by
@@ -116,6 +116,8 @@ nothing here depends on a particular video, subject or demo language.
   must never be able to read or reuse another tenant's job.
 - **Rejected alternative:** local JWT verification, which would add a
   cryptography dependency and algorithm-confusion surface.
+- **Superseded by D22:** the small deployment now uses local Postgres-backed
+  Basic auth and has no tenant layer. OIDC remains an optional fallback.
 
 ## D15 — Long videos use bounded, quality-equivalent processing
 
@@ -179,3 +181,37 @@ nothing here depends on a particular video, subject or demo language.
   no longer required by the small deployment. Browser uploads omit the API
   bearer token on external presigned URLs, and bucket CORS is an operator
   requirement.
+
+## D21 — Small deployment replaces R2 with Backblaze B2
+
+- **Decision:** switch `deploy/small` from `R2ObjectStore` to
+  `B2ObjectStore`, configured by `B2_REGION`, `B2_KEY_ID`,
+  `B2_APPLICATION_KEY` and `B2_BUCKET_NAME`. Keep `r2.py` and
+  `deploy/cloudflare/` as reference implementations only. D20 is superseded
+  for the small deployment.
+- **Why:** the user wants Backblaze B2 as the production object store. B2 has
+  an S3-compatible API, so the `ObjectStore` boundary, validation, workers and
+  output schema stay unchanged and `boto3==1.37.0` remains the only SDK.
+- **Consequence:** no Cloudflare account ID or R2 token is needed in
+  production. `ServiceConfig` exposes `b2_*` fields (secrets excluded from
+  `repr` and redacted in logs), and `build_service_deps()` requires the four
+  `B2_*` variables. Operators must create a bucket-scoped application key and
+  configure B2 bucket CORS for the UI origin. See ADR-0018.
+
+## D22 — Local Basic auth and per-user jobs
+
+- **Decision:** the small deployment uses HTTP Basic auth backed by an
+  `auth_users` table in the existing local Postgres. Passwords are stored as
+  salted PBKDF2-HMAC-SHA256 hashes (600,000 iterations by default) and are
+  managed with `python -m bodhan_dub.service.users`. Every Basic user receives
+  `jobs:read` and `jobs:write`. Remove `tenant_id` from jobs, stores, API
+  ownership checks and idempotency keys; `user_id = username` is the only
+  ownership boundary.
+- **Why:** the user wants simple local username/password auth without Clerk,
+  Supabase or multi-tenancy, while keeping local Postgres, RabbitMQ and B2.
+- **Consequence:** Basic takes priority, then OIDC, then the `API_KEYS`
+  fallback for CLIs/tests. The UI sends Basic on API calls and omits it on
+  external B2 URLs. Existing databases need the non-destructive migration in
+  `deploy/small/migrations/0001_drop_tenant_id.sql`. Basic re-sends secrets, so
+  production must use TLS or localhost binding plus proxy rate limiting. See
+  ADR-0019.

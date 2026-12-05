@@ -12,7 +12,7 @@ Accepted — 2026-11-30.
 - Gate semantics are calibrated per case: `cer <= warn_above` is `ok`/`pass` (exit `0`), `warn_above < cer <= fail_above` is `warned`/`warn` (exit `2`), and `cer > fail_above` is `failed`/`fail` (exit `1`). A missing reference or candidate is also `failed`; it is never a silent pass. Defaults are `warn_above=0.10` and `fail_above=0.25`, overridable by fixture values or CLI flags. The fixture threshold is inclusive at its upper bound, and the overall result is the worst case status.
 - `python tools/eval_gates.py --self-test` exercises perfect, punctuation/case-insensitive, warned, failed, and threshold-boundary cases plus the committed fixture. It performs no network calls and uses no API keys. Running the script without `--self-test` evaluates the fixture (or `--fixture PATH`) in the same offline way and prints one JSON summary containing `status`, `gate_status`, per-case CERs, and `exit_code`.
 - `tests/test_golden_set.py` checks fixture/fake-client parity, CER parity with the runtime implementation, perfect and imperfect matches, threshold boundaries, and report alignment. A deterministic `Report.finish()` run built from the fixture confirms that harness and report share the `pass`/`warn`/`fail` gate vocabulary and the `0`/`2`/`1` exit contract for `ok`/`warned`/`failed`.
-- `tests/test_load.py` defines its own local-adapter fixtures (no import from `test_service.py`). It submits many jobs through `ThreadPoolExecutor` against a low queue depth and a low per-user token bucket, asserts `429` with `Retry-After`, checks tenant-scoped reads/lists/downloads, drains jobs through fake handlers to verify retries and DLQ placement, and verifies artifact bytes and quality metadata for successful jobs. It uses no sleeps and no provider SDKs.
+- `tests/test_load.py` defines its own local-adapter fixtures (no import from `test_service.py`). It submits many jobs through `ThreadPoolExecutor` against a low queue depth and a low per-user token bucket, asserts `429` with `Retry-After`, checks per-user reads/lists/downloads, drains jobs through fake handlers to verify retries and DLQ placement, and verifies artifact bytes and quality metadata for successful jobs. It uses no sleeps and no provider SDKs.
 - No new Python dependency is introduced. The harness uses only the standard library; tests reuse existing `pytest`, FastAPI `TestClient`, and the existing fake clients. `src/**` is unchanged.
 
 ## Consequences
@@ -25,7 +25,7 @@ Accepted — 2026-11-30.
 - Call live Bodhan providers from tests: rejected; non-deterministic, costly, and requires credentials.
 - Add a CER/difflib library: rejected; stdlib edit distance and existing `qa.normalize` already provide the semantics.
 - Store generated audio/video binaries in the fixture: rejected; the fake client generates media at test time and text fixtures are reviewable.
-- Compare only throughput in load tests: rejected; ADR-0006 requires quality evidence and tenant isolation under pressure.
+- Compare only throughput in load tests: rejected; ADR-0006 requires quality evidence and per-user isolation under pressure.
 - Change the runtime report gate in this change: rejected; out of scope and would alter production behavior.
 
 ## Compliance notes

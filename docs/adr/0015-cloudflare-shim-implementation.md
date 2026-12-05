@@ -39,7 +39,7 @@ Worker shim routes implemented by `deploy/cloudflare/src/index.ts` (relative to 
 | `POST /jobs`, `GET/PATCH /jobs/{id}` | `create`, `get`, `update` | per-job Durable Object + registry index |
 | `POST /jobs/{id}/transition` | `transition` | per-job Durable Object (serialized state machine) |
 | `GET/POST /jobs/{id}/events` | `events`, `append_event` | per-job Durable Object |
-| `GET /jobs?cursor&limit&tenant_id&user_id` | `list` | registry Durable Object (cursor pagination) |
+| `GET /jobs?cursor&limit&user_id` | `list` | registry Durable Object (cursor pagination) |
 | `POST /idempotency/claim` | `claim_idempotent` | registry Durable Object (atomic claim) |
 | `POST /queue/enqueue`, `POST /queue/receive` | `enqueue`, `receive` | registry Durable Object (+ best-effort Queue mirror) |
 | `POST /queue/{id}/ack`, `/nack`, `/to_dlq` | `ack`, `nack`, `to_dlq` | registry Durable Object |
