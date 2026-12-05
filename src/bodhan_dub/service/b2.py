@@ -1,7 +1,7 @@
 """Direct Backblaze B2 object storage via the S3-compatible API.
 
-This adapter implements the shared ``ObjectStore`` boundary without a Worker
-shim. Backblaze documents the S3 endpoint as
+This adapter implements the shared ``ObjectStore`` boundary directly.
+Backblaze documents the S3 endpoint as
 ``https://s3.<region>.backblazeb2.com`` and maps B2 application key IDs to S3
 access key IDs and application keys to S3 secret access keys. ``boto3`` is
 imported lazily so the default CLI and test paths do not need the SDK installed.

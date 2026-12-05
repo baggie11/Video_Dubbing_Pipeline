@@ -2,8 +2,8 @@
 
 The inline HTML job board was removed. This module now assembles local dev
 adapters, starts a worker, and serves the separate React/Vite build from
-``frontend/dist``. The production deployment swaps in Cloudflare adapters
-without changing this entry point.
+``frontend/dist``. The production deployment swaps in durable adapters without
+changing this entry point.
 """
 
 from __future__ import annotations

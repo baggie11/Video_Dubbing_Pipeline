@@ -13,13 +13,6 @@ from .adapters import (
 )
 from .api import ServiceDeps, create_app
 from .auth import BasicAuthProvider, OidcIntrospectionProvider
-from .cloudflare import (
-    CloudflareJobStore,
-    CloudflareObjectStore,
-    CloudflareQueue,
-    CloudflareSecrets,
-    CloudflareShimError,
-)
 from .config import ServiceConfig, log_event
 from .local import (
     DevAuthProvider,
@@ -42,7 +35,6 @@ from .postgres import (
     PostgresTaskClock,
     PostgresUserStore,
 )
-from .r2 import R2ObjectStore, R2StorageError
 from .rabbitmq import RabbitMQJobQueue
 from .models import (
     ALLOWED_TRANSITIONS,
@@ -73,11 +65,6 @@ __all__ = [
     "BasicAuthProvider",
     "build_stage_tasks",
     "CancelledError",
-    "CloudflareJobStore",
-    "CloudflareObjectStore",
-    "CloudflareQueue",
-    "CloudflareSecrets",
-    "CloudflareShimError",
     "DevAuthProvider",
     "HandlerContext",
     "InMemoryRateLimiter",
@@ -114,8 +101,6 @@ __all__ = [
     "PostgresTaskClock",
     "PostgresUserStore",
     "RabbitMQJobQueue",
-    "R2ObjectStore",
-    "R2StorageError",
     "pipeline_handler",
     "validate_identifier",
     "validate_object_key",

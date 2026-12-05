@@ -1,8 +1,7 @@
 """Cloud-agnostic boundaries used by the service layer.
 
-Implementations must be replaceable without changing API or worker code. The
-direct R2 adapter uses Cloudflare's S3-compatible API; the Cloudflare shim
-adapter remains a reference implementation. Local adapters are for tests and
+Implementations must be replaceable without changing API or worker code.
+Backblaze B2 is the production object store; local adapters are for tests and
 development only.
 """
 
@@ -51,7 +50,7 @@ def validate_object_key(key: str) -> str:
 
 
 def validate_identifier(value: str, label: str = "identifier") -> str:
-    """Validate an opaque id used in filesystem or shim paths."""
+    """Validate an opaque id used in filesystem or object-store paths."""
     if not isinstance(value, str) or not _ID_RE.match(value):
         raise ValueError(f"invalid {label}")
     return value

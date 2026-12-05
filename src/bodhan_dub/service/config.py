@@ -15,7 +15,7 @@ __all__ = ["ServiceConfig", "log_event"]
 
 
 _SENSITIVE_KEYS = frozenset({
-    "api_key", "api_keys", "authorization", "cf_shim_token", "token",
+    "api_key", "api_keys", "authorization", "token",
     "secret", "secrets", "password", "headers", "payload", "body",
     "oidc_client_secret", "b2_key_id", "b2_application_key",
 })
@@ -59,8 +59,6 @@ class ServiceConfig:
     b2_application_key: str = field(default="", repr=False)
     b2_bucket_name: str = ""
     b2_endpoint_url: str = ""
-    cf_shim_url: str = ""
-    cf_shim_token: str = field(default="", repr=False)
     oidc_introspection_url: str = ""
     oidc_audience: str = ""
     oidc_issuer: str = ""
@@ -83,7 +81,6 @@ class ServiceConfig:
     )
     temp_max_bytes: int = 2 * 1024**3
     worker_max_attempts: int = 3
-    shim_timeout_s: float = 10.0
     request_timeout_s: float = 15.0
     upload_url_ttl_s: int = 900
     download_url_ttl_s: int = 300
@@ -104,7 +101,6 @@ class ServiceConfig:
         self.min_duration_s = max(0.0, float(self.min_duration_s))
         self.temp_max_bytes = max(1024, int(self.temp_max_bytes))
         self.worker_max_attempts = max(1, int(self.worker_max_attempts))
-        self.shim_timeout_s = max(0.1, float(self.shim_timeout_s))
         self.oidc_cache_ttl_s = max(0.0, float(self.oidc_cache_ttl_s))
         self.oidc_clock_skew_s = max(0.0, float(self.oidc_clock_skew_s))
         self.upload_url_ttl_s = max(30, int(self.upload_url_ttl_s))
@@ -136,8 +132,6 @@ class ServiceConfig:
             b2_application_key=os.environ.get("B2_APPLICATION_KEY", ""),
             b2_bucket_name=os.environ.get("B2_BUCKET_NAME", ""),
             b2_endpoint_url=os.environ.get("B2_ENDPOINT_URL", ""),
-            cf_shim_url=os.environ.get("CF_SHIM_URL", ""),
-            cf_shim_token=os.environ.get("CF_SHIM_TOKEN", ""),
             oidc_introspection_url=os.environ.get("OIDC_INTROSPECTION_URL", ""),
             oidc_audience=os.environ.get("OIDC_AUDIENCE", ""),
             oidc_issuer=os.environ.get("OIDC_ISSUER", ""),
