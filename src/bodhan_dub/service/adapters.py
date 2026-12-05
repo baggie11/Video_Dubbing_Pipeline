@@ -117,7 +117,6 @@ class JobStore(Protocol):
         cursor: str | None = None,
         limit: int = 50,
         *,
-        tenant_id: str | None = None,
         user_id: str | None = None,
     ) -> tuple[list[Job], str | None]: ...
 
@@ -167,7 +166,6 @@ class RateLimiter(Protocol):
 @dataclass(frozen=True)
 class AuthContext:
     principal: str
-    tenant_id: str = "default"
     user_id: str | None = None
     scopes: frozenset[str] = field(default_factory=frozenset)
 
@@ -178,7 +176,7 @@ class AuthContext:
 
 @runtime_checkable
 class AuthProvider(Protocol):
-    """Authenticate request headers into a tenant-scoped identity."""
+    """Authenticate request headers into a per-user identity."""
 
     def authenticate(self, headers: Mapping[str, str]) -> AuthContext | None: ...
 

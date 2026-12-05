@@ -1,8 +1,12 @@
 # ADR 0011 — Production authentication, scopes and tenant isolation
 
-- **Status:** Accepted
+- **Status:** Superseded in part by ADR-0019
 - **Date:** 2026-11-30
 - **Dependencies:** no new Python dependencies
+
+> Historical note: the OIDC/scopes guidance remains valid as an optional
+> fallback, but tenant isolation was removed in ADR-0019. Jobs are now owned by
+> `user_id = username` only.
 
 ## Context
 

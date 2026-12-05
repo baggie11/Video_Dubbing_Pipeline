@@ -117,7 +117,6 @@ def _coerce_enum(value: Any, enum_type: type[Enum], default: Any) -> Any:
 @dataclass
 class Job:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    tenant_id: str = "default"
     user_id: str = "default"
     content_hash: str = ""
     config_hash: str = ""

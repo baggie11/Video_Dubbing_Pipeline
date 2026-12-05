@@ -42,8 +42,8 @@ def service(tmp_path):
     store = LocalJobStore(tmp_path / "state")
     queue = LocalQueue(tmp_path / "queue", lease_s=30.0, max_attempts=2)
     auth = DevAuthProvider({
-        "key-alice": AuthContext("alice", "tenant-a", "alice"),
-        "key-bob": AuthContext("bob", "tenant-b", "bob"),
+        "key-alice": AuthContext("alice", user_id="alice"),
+        "key-bob": AuthContext("bob", user_id="bob"),
     })
     limiter = InMemoryRateLimiter(capacity=50, refill_per_s=1.0, daily_quota=50)
     deps = ServiceDeps(
@@ -51,7 +51,7 @@ def service(tmp_path):
         limiter=limiter, config=config,
     )
     return SimpleNamespace(
-        config=config, objects=objects, store=store, queue=queue,
+        config=config, objects=objects, store=store, queue=queue, deps=deps,
         limiter=limiter, client=TestClient(create_app(deps)), tmp_path=tmp_path,
     )
 
@@ -209,6 +209,19 @@ def test_auth_401_and_per_user_rate_limit(service):
     assert int(limited.headers["Retry-After"]) >= 1
 
 
+def test_401_challenge_uses_provider_challenge(service) -> None:
+    class BasicLike:
+        challenge = 'Basic realm="test"'
+
+        def authenticate(self, headers):
+            return None
+
+    service.deps.auth = BasicLike()
+    response = service.client.get("/api/jobs")
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == 'Basic realm="test"'
+
+
 def test_object_key_path_traversal_is_rejected(service):
     upload = service.client.post(
         "/api/uploads", json={"key": "../etc/passwd"}, headers=AUTH
@@ -222,7 +235,7 @@ def test_object_key_path_traversal_is_rejected(service):
         service.objects.put("../escape.bin", b"nope")
 
 
-def test_idempotency_and_job_reads_are_tenant_scoped(service):
+def test_idempotency_and_job_reads_are_user_scoped(service):
     alice = post_job(service, content_hash="shared-content")
     bob = post_job(
         service,
@@ -273,7 +286,6 @@ def test_oidc_introspection_validates_claims_and_caches_by_digest():
     session = _FakeSession({
         "active": True,
         "sub": "user|abc123",
-        "tenant": "acme",
         "scope": "jobs:read jobs:write profile",
         "aud": ["bodhan-dub", "other"],
         "iss": "https://issuer.example",
@@ -284,7 +296,6 @@ def test_oidc_introspection_validates_claims_and_caches_by_digest():
 
     context = auth.authenticate(headers)
     assert context is not None
-    assert context.tenant_id == "acme"
     assert context.user_id == context.principal
     assert context.scopes == frozenset({"jobs:read", "jobs:write", "profile"})
     assert auth.authenticate(headers) == context
@@ -302,7 +313,7 @@ def test_scope_enforcement_requires_declared_scopes(service):
             self.scopes = frozenset(scopes)
 
         def authenticate(self, headers):
-            return AuthContext("scoped-user", "tenant-s", "scoped-user", self.scopes)
+            return AuthContext("scoped-user", user_id="scoped-user", scopes=self.scopes)
 
     auth = FixedAuth({"jobs:read"})
     service.client.app.state.deps.auth = auth

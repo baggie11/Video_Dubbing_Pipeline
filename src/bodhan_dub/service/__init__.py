@@ -12,7 +12,7 @@ from .adapters import (
     validate_identifier,
 )
 from .api import ServiceDeps, create_app
-from .auth import OidcIntrospectionProvider
+from .auth import BasicAuthProvider, OidcIntrospectionProvider
 from .cloudflare import (
     CloudflareJobStore,
     CloudflareObjectStore,
@@ -35,7 +35,13 @@ from .stages import (
     source_asr_handler,
     source_prep_handler,
 )
-from .postgres import PostgresJobStore, PostgresRateLimiter, PostgresTaskClock
+from .b2 import B2ObjectStore, B2StorageError
+from .postgres import (
+    PostgresJobStore,
+    PostgresRateLimiter,
+    PostgresTaskClock,
+    PostgresUserStore,
+)
 from .r2 import R2ObjectStore, R2StorageError
 from .rabbitmq import RabbitMQJobQueue
 from .models import (
@@ -62,6 +68,9 @@ __all__ = [
     "ALLOWED_TRANSITIONS",
     "AuthContext",
     "AuthProvider",
+    "B2ObjectStore",
+    "B2StorageError",
+    "BasicAuthProvider",
     "build_stage_tasks",
     "CancelledError",
     "CloudflareJobStore",
@@ -103,6 +112,7 @@ __all__ = [
     "PostgresJobStore",
     "PostgresRateLimiter",
     "PostgresTaskClock",
+    "PostgresUserStore",
     "RabbitMQJobQueue",
     "R2ObjectStore",
     "R2StorageError",

@@ -44,8 +44,8 @@ def load_service(tmp_path) -> SimpleNamespace:
     store = LocalJobStore(tmp_path / "state")
     queue = LocalQueue(tmp_path / "queue", lease_s=30.0, max_attempts=2)
     auth = DevAuthProvider({
-        "key-alice": AuthContext("alice", "tenant-a", "alice"),
-        "key-bob": AuthContext("bob", "tenant-b", "bob"),
+        "key-alice": AuthContext("alice", user_id="alice"),
+        "key-bob": AuthContext("bob", user_id="bob"),
     })
     limiter = InMemoryRateLimiter(capacity=20, refill_per_s=0.0, daily_quota=100)
     deps = ServiceDeps(
@@ -78,7 +78,7 @@ def _post(
 
 
 def _report_bytes(job) -> bytes:
-    digest = f"{job.tenant_id}|{job.content_hash}|{job.id}|report".encode("utf-8")
+    digest = f"{job.user_id}|{job.content_hash}|{job.id}|report".encode("utf-8")
     return hashlib.sha256(digest).digest()
 
 
@@ -118,7 +118,7 @@ def _drain(service: SimpleNamespace, *, limit: int = 24) -> int:
     return processed
 
 
-def _assert_tenant_isolation(
+def _assert_user_isolation(
     service: SimpleNamespace, job, owner_headers: dict[str, str], other_headers: dict[str, str]
 ) -> None:
     assert service.client.get(f"/api/jobs/{job.id}", headers=owner_headers).status_code == 200
@@ -186,11 +186,9 @@ def test_queue_backpressure_under_concurrent_submissions_keeps_quality(
     for response in prefilled:
         job = load_service.store.get(response.json()["id"])
         assert job is not None
-        owner_headers, other_headers = (
-            (ALICE, BOB) if job.tenant_id == "tenant-a" else (BOB, ALICE)
-        )
-        assert job.tenant_id in {"tenant-a", "tenant-b"}
-        _assert_tenant_isolation(load_service, job, owner_headers, other_headers)
+        owner_headers, other_headers = (ALICE, BOB) if job.user_id == "alice" else (BOB, ALICE)
+        assert job.user_id in {"alice", "bob"}
+        _assert_user_isolation(load_service, job, owner_headers, other_headers)
         _assert_artifact_integrity(load_service, job, owner_headers)
 
 
@@ -214,10 +212,10 @@ def test_low_per_user_rate_limit_is_isolated_and_returns_retry_after(
 
     bob = _post(load_service, "rate-bob", headers=BOB)
     assert bob.status_code == 201
-    assert load_service.store.get(bob.json()["id"]).tenant_id == "tenant-b"
+    assert load_service.store.get(bob.json()["id"]).user_id == "bob"
 
 
-def test_failing_handler_retries_then_dead_letters_without_crossing_tenants(
+def test_failing_handler_retries_then_dead_letters_without_crossing_users(
     load_service: SimpleNamespace,
 ) -> None:
     failed_response = _post(load_service, "load-fail", headers=ALICE)
@@ -237,9 +235,9 @@ def test_failing_handler_retries_then_dead_letters_without_crossing_tenants(
         event for event in load_service.store.events(failed.id) if event.type == "task_failed"
     ]
     assert [event.data["attempt"] for event in failed_events] == [1, 2]
-    _assert_tenant_isolation(load_service, failed, ALICE, BOB)
+    _assert_user_isolation(load_service, failed, ALICE, BOB)
 
     succeeded = load_service.store.get(ok_response.json()["id"])
     assert succeeded is not None
-    _assert_tenant_isolation(load_service, succeeded, BOB, ALICE)
+    _assert_user_isolation(load_service, succeeded, BOB, ALICE)
     _assert_artifact_integrity(load_service, succeeded, BOB)

@@ -18,8 +18,21 @@ function parseLangs(value: string): string[] {
   return Array.from(new Set(value.split(",").map((item) => item.trim().toLowerCase()).filter(Boolean)));
 }
 
+function basicAuthHeader(username: string, password: string): string {
+  if (!username || !password) {
+    return "";
+  }
+  const bytes = new TextEncoder().encode(`${username}:${password}`);
+  let binary = "";
+  bytes.forEach((byte) => {
+    binary += String.fromCharCode(byte);
+  });
+  return `Basic ${btoa(binary)}`;
+}
+
 export default function App() {
-  const [token, setToken] = useState(() => localStorage.getItem("bodhan-token") || "local-dev-key");
+  const [username, setUsername] = useState(() => localStorage.getItem("bodhan-username") || "");
+  const [password, setPassword] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [langs, setLangs] = useState("hi");
   const [qaMode, setQaMode] = useState("full");
@@ -28,10 +41,12 @@ export default function App() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const pollRef = useRef<number | null>(null);
+  const authHeader = basicAuthHeader(username, password);
 
   useEffect(() => {
-    localStorage.setItem("bodhan-token", token);
-  }, [token]);
+    localStorage.setItem("bodhan-username", username);
+    localStorage.removeItem("bodhan-token");
+  }, [username]);
 
   const clearPolling = useCallback(() => {
     if (pollRef.current !== null) {
@@ -44,13 +59,13 @@ export default function App() {
 
   const poll = useCallback(async (id: string) => {
     try {
-      const current = await getJob(token, id);
+      const current = await getJob(authHeader, id);
       setJob(current);
       if (TERMINAL.has(current.status)) {
         clearPolling();
         setBusy(false);
         if (current.status === "succeeded") {
-          setDownloads(await getDownloads(token, id));
+          setDownloads(await getDownloads(authHeader, id));
         }
         return;
       }
@@ -60,7 +75,7 @@ export default function App() {
       setBusy(false);
       setError(caught instanceof ApiError ? caught.message : String(caught));
     }
-  }, [clearPolling, token]);
+  }, [authHeader, clearPolling]);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -68,6 +83,10 @@ export default function App() {
     setError("");
     setDownloads([]);
     setJob(null);
+    if (!authHeader) {
+      setError("Enter your username and password.");
+      return;
+    }
     if (!file) {
       setError("Choose a video first.");
       return;
@@ -81,9 +100,9 @@ export default function App() {
     try {
       const key = `uploads/${crypto.randomUUID()}-${file.name.replace(/[^A-Za-z0-9._-]/g, "_")}`;
       const contentType = file.type || "application/octet-stream";
-      const signed = await signUpload(token, key, contentType);
-      await uploadFile(signed, file, token);
-      const created = await createJob(token, key, targets, { qa_mode: qaMode }, contentType);
+      const signed = await signUpload(authHeader, key, contentType);
+      await uploadFile(signed, file, authHeader);
+      const created = await createJob(authHeader, key, targets, { qa_mode: qaMode }, contentType);
       setJob(created);
       pollRef.current = window.setTimeout(() => void poll(created.id), 600);
     } catch (caught) {
@@ -95,12 +114,23 @@ export default function App() {
   const cancel = async () => {
     if (!job) return;
     try {
-      setJob(await cancelJob(token, job.id));
+      setJob(await cancelJob(authHeader, job.id));
       clearPolling();
       setBusy(false);
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : String(caught));
     }
+  };
+
+  const signOut = () => {
+    clearPolling();
+    setUsername("");
+    setPassword("");
+    setFile(null);
+    setJob(null);
+    setDownloads([]);
+    setError("");
+    setBusy(false);
   };
 
   const status = job?.status ?? (busy ? "submitting" : "idle");
@@ -112,8 +142,21 @@ export default function App() {
       <p>Upload an English video, choose target languages, and download dubbed MP4s.</p>
       <form onSubmit={submit}>
         <label>
-          API token
-          <input type="password" value={token} onChange={(e) => setToken(e.target.value)} />
+          Username
+          <input
+            value={username}
+            autoComplete="username"
+            onChange={(e) => setUsername(e.target.value)}
+          />
+        </label>
+        <label>
+          Password
+          <input
+            type="password"
+            value={password}
+            autoComplete="current-password"
+            onChange={(e) => setPassword(e.target.value)}
+          />
         </label>
         <label>
           Source video
@@ -136,6 +179,9 @@ export default function App() {
           </select>
         </label>
         <button type="submit" disabled={busy}>{busy ? "Working…" : "Dub video"}</button>
+        {username || password ? (
+          <button type="button" onClick={signOut}>Sign out</button>
+        ) : null}
       </form>
 
       <section aria-live="polite">

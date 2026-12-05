@@ -5,6 +5,7 @@ These are intentionally simple and are not a production storage tier.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -216,7 +217,6 @@ class LocalJobStore:
         cursor: str | None = None,
         limit: int = 50,
         *,
-        tenant_id: str | None = None,
         user_id: str | None = None,
     ) -> tuple[list[Job], str | None]:
         with self._lock:
@@ -225,8 +225,6 @@ class LocalJobStore:
                 try:
                     job = Job.from_dict(_decode(path))
                 except (OSError, ValueError):
-                    continue
-                if tenant_id is not None and job.tenant_id != tenant_id:
                     continue
                 if user_id is not None and job.user_id != user_id:
                     continue
@@ -516,7 +514,13 @@ class InMemoryRateLimiter:
 
 
 class DevAuthProvider:
-    """Development auth provider using constant-time API key comparison."""
+    """Development auth provider using constant-time API key comparison.
+
+    Bearer tokens and ``X-API-Key`` keep working for CLIs and tests. For the
+    React UI, Basic credentials are also accepted when ``password`` is a
+    configured key and ``username`` matches that key's user. This keeps the
+    local ``--web`` path usable without a live identity provider.
+    """
 
     def __init__(self, api_keys: Mapping[str, AuthContext | str] | None = None) -> None:
         self._keys = dict(api_keys or {})
@@ -531,7 +535,33 @@ class DevAuthProvider:
             return raw.strip()
         return headers.get("x-api-key") or headers.get("X-API-Key")
 
+    @staticmethod
+    def _basic(headers: Mapping[str, str]) -> tuple[str, str] | None:
+        raw = headers.get("authorization") or headers.get("Authorization") or ""
+        parts = raw.split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "basic":
+            return None
+        try:
+            decoded = base64.b64decode(parts[1].strip(), validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        username, separator, password = decoded.partition(":")
+        if not separator or not username:
+            return None
+        return username, password
+
     def authenticate(self, headers: Mapping[str, str]) -> AuthContext | None:
+        credentials = self._basic(headers)
+        if credentials is not None:
+            username, password = credentials
+            for key, context in self._keys.items():
+                if not hmac.compare_digest(password, key):
+                    continue
+                if not isinstance(context, AuthContext):
+                    context = AuthContext(principal=str(context), user_id=str(context))
+                return context if context.user_id == username else None
+            return None
+
         token = self._token(headers)
         if not token:
             return None
@@ -539,7 +569,7 @@ class DevAuthProvider:
             if hmac.compare_digest(token, key):
                 if isinstance(context, AuthContext):
                     return context
-                return AuthContext(principal=str(context), tenant_id="default", user_id=str(context))
+                return AuthContext(principal=str(context), user_id=str(context))
         return None
 
     def __repr__(self) -> str:

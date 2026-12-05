@@ -102,7 +102,7 @@ def create_app(
             raise HTTPException(
                 status_code=401,
                 detail="unauthorized",
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": getattr(deps.auth, "challenge", "Bearer")},
             )
         return context
 
@@ -180,7 +180,7 @@ def create_app(
 
     def owned_job(job_id: str, auth: AuthContext) -> Job:
         job = deps.store.get(job_id)
-        if job is None or job.tenant_id != auth.tenant_id or job.user_id != auth.user_id:
+        if job is None or job.user_id != auth.user_id:
             raise HTTPException(status_code=404, detail="job not found")
         return job
 
@@ -256,13 +256,10 @@ def create_app(
         content_hash = str(payload.get("content_hash") or head.get("etag") or key)
         config_hash = str(payload.get("config_hash") or _digest({"langs": langs, "settings": settings}))
         model_version = str(payload.get("model_version") or deps.config.default_model_version)
-        idem_key = (
-            f"{auth.tenant_id}|{auth.user_id}|{content_hash}|{config_hash}|{model_version}"
-        )
+        idem_key = f"{auth.user_id}|{content_hash}|{config_hash}|{model_version}"
 
         now = time.time()
         job = Job(
-            tenant_id=auth.tenant_id,
             user_id=str(auth.user_id),
             content_hash=content_hash,
             config_hash=config_hash,
@@ -286,9 +283,7 @@ def create_app(
         if claimed != job.id:
             existing = deps.store.get(claimed)
             if existing is not None:
-                if (existing.tenant_id, str(existing.user_id)) != (
-                    auth.tenant_id, str(auth.user_id)
-                ):
+                if existing.user_id != str(auth.user_id):
                     raise HTTPException(status_code=404, detail="job not found")
                 log_event(_logger, "job_idempotent_hit", trace_id=trace(request),
                           job_id=existing.id, stage=existing.stage)
@@ -339,9 +334,7 @@ def create_app(
         auth: AuthContext = Depends(current_auth),
     ) -> dict[str, Any]:
         require_scope(auth, "jobs:read")
-        jobs, next_cursor = deps.store.list(
-            cursor, limit, tenant_id=auth.tenant_id, user_id=str(auth.user_id)
-        )
+        jobs, next_cursor = deps.store.list(cursor, limit, user_id=str(auth.user_id))
         log_event(_logger, "jobs_listed", trace_id=trace(request), job_id="",
                   stage="list", count=len(jobs))
         return {"jobs": [job_payload(job) for job in jobs], "next_cursor": next_cursor}

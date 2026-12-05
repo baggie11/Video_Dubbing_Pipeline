@@ -17,12 +17,20 @@ __all__ = ["ServiceConfig", "log_event"]
 _SENSITIVE_KEYS = frozenset({
     "api_key", "api_keys", "authorization", "cf_shim_token", "token",
     "secret", "secrets", "password", "headers", "payload", "body",
-    "oidc_client_secret", "r2_access_key_id", "r2_secret_access_key",
+    "oidc_client_secret", "b2_key_id", "b2_application_key",
 })
 
 
 def _redact(key: str, value: Any) -> Any:
     return "***" if key.lower() in _SENSITIVE_KEYS else value
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "")
+    text = raw.strip().lower()
+    if not text:
+        return default
+    return text in {"1", "true", "yes", "on"}
 
 
 def log_event(logger: logging.Logger, event: str, **fields_: Any) -> None:
@@ -46,12 +54,11 @@ class ServiceConfig:
     Secret-bearing fields are excluded from ``repr`` and from ``redacted()``.
     """
 
-    r2_account_id: str = ""
-    r2_access_key_id: str = field(default="", repr=False)
-    r2_secret_access_key: str = field(default="", repr=False)
-    r2_bucket_name: str = ""
-    r2_region: str = "auto"
-    r2_endpoint_url: str = ""
+    b2_region: str = ""
+    b2_key_id: str = field(default="", repr=False)
+    b2_application_key: str = field(default="", repr=False)
+    b2_bucket_name: str = ""
+    b2_endpoint_url: str = ""
     cf_shim_url: str = ""
     cf_shim_token: str = field(default="", repr=False)
     oidc_introspection_url: str = ""
@@ -62,8 +69,8 @@ class ServiceConfig:
     oidc_scopes_required: tuple[str, ...] = field(default_factory=tuple)
     oidc_cache_ttl_s: float = 60.0
     oidc_clock_skew_s: float = 30.0
-    oidc_tenant_claim: str = "tenant"
     oidc_user_claim: str = "sub"
+    basic_auth_enabled: bool = False
     api_keys: tuple[str, ...] = field(default_factory=tuple, repr=False)
     max_queue_depth: int = 100
     per_user_concurrency: int = 2
@@ -89,7 +96,6 @@ class ServiceConfig:
     def __post_init__(self) -> None:
         self.temp_root = Path(self.temp_root).expanduser().resolve()
         self.temp_root.mkdir(parents=True, exist_ok=True)
-        self.r2_region = str(self.r2_region or "auto")
         self.max_queue_depth = max(1, int(self.max_queue_depth))
         self.per_user_concurrency = max(1, int(self.per_user_concurrency))
         self.daily_quota = max(1, int(self.daily_quota))
@@ -125,12 +131,11 @@ class ServiceConfig:
         raw_scopes = os.environ.get("OIDC_SCOPES_REQUIRED", "")
         required_scopes = tuple(scope.strip() for scope in raw_scopes.split(",") if scope.strip())
         return cls(
-            r2_account_id=os.environ.get("R2_ACCOUNT_ID", ""),
-            r2_access_key_id=os.environ.get("R2_ACCESS_KEY_ID", ""),
-            r2_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", ""),
-            r2_bucket_name=os.environ.get("R2_BUCKET_NAME", ""),
-            r2_region=os.environ.get("R2_REGION", "auto"),
-            r2_endpoint_url=os.environ.get("R2_ENDPOINT_URL", ""),
+            b2_region=os.environ.get("B2_REGION", ""),
+            b2_key_id=os.environ.get("B2_KEY_ID", ""),
+            b2_application_key=os.environ.get("B2_APPLICATION_KEY", ""),
+            b2_bucket_name=os.environ.get("B2_BUCKET_NAME", ""),
+            b2_endpoint_url=os.environ.get("B2_ENDPOINT_URL", ""),
             cf_shim_url=os.environ.get("CF_SHIM_URL", ""),
             cf_shim_token=os.environ.get("CF_SHIM_TOKEN", ""),
             oidc_introspection_url=os.environ.get("OIDC_INTROSPECTION_URL", ""),
@@ -141,7 +146,7 @@ class ServiceConfig:
             oidc_scopes_required=required_scopes,
             oidc_cache_ttl_s=float(os.environ.get("OIDC_CACHE_TTL_S", "60")),
             oidc_clock_skew_s=float(os.environ.get("OIDC_CLOCK_SKEW_S", "30")),
-            oidc_tenant_claim=os.environ.get("OIDC_TENANT_CLAIM", "tenant"),
+            basic_auth_enabled=_env_bool("BASIC_AUTH_ENABLED"),
             oidc_user_claim=os.environ.get("OIDC_USER_CLAIM", "sub"),
             api_keys=api_keys,
             max_queue_depth=int(os.environ.get("MAX_QUEUE_DEPTH", "100")),

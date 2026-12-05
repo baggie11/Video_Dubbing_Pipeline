@@ -55,9 +55,9 @@ function encodeKey(key: string): string {
   return key.split("/").map(encodeURIComponent).join("/");
 }
 
-async function request<T>(path: string, token: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string, authHeader: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${token}`);
+  headers.set("Authorization", authHeader);
   const response = await fetch(path, { ...init, headers });
   if (!response.ok) {
     const body = await response.text();
@@ -67,23 +67,27 @@ async function request<T>(path: string, token: string, init: RequestInit = {}): 
 }
 
 export async function signUpload(
-  token: string,
+  authHeader: string,
   key: string,
   content_type: string,
 ): Promise<SignedUrl> {
-  return request<SignedUrl>("/api/uploads", token, {
+  return request<SignedUrl>("/api/uploads", authHeader, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ key, content_type }),
   });
 }
 
-export async function uploadFile(signed: SignedUrl, file: File, token: string): Promise<void> {
+export async function uploadFile(
+  signed: SignedUrl,
+  file: File,
+  authHeader: string,
+): Promise<void> {
   const headers = new Headers(signed.headers);
-  // Local signed URLs point back at the API, which requires the bearer token.
-  // External presigned URLs (direct R2) must not carry a second auth mechanism.
+  // Local signed URLs point back at the API, which requires our auth header.
+  // External presigned URLs (direct B2) must not carry a second auth mechanism.
   if (signed.url.startsWith("local://upload/")) {
-    headers.set("Authorization", `Bearer ${token}`);
+    headers.set("Authorization", authHeader);
   }
   const response = await fetch(browserUrl(signed), {
     method: signed.method || "PUT",
@@ -96,30 +100,30 @@ export async function uploadFile(signed: SignedUrl, file: File, token: string): 
 }
 
 export async function createJob(
-  token: string,
+  authHeader: string,
   objectKey: string,
   langs: string[],
   settings: Record<string, unknown>,
   contentType: string,
 ): Promise<Job> {
-  return request<Job>("/api/jobs", token, {
+  return request<Job>("/api/jobs", authHeader, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ object_key: objectKey, langs, settings, content_type: contentType }),
   });
 }
 
-export async function getJob(token: string, id: string): Promise<Job> {
-  return request<Job>(`/api/jobs/${encodeURIComponent(id)}`, token);
+export async function getJob(authHeader: string, id: string): Promise<Job> {
+  return request<Job>(`/api/jobs/${encodeURIComponent(id)}`, authHeader);
 }
 
-export async function getDownloads(token: string, id: string): Promise<Download[]> {
+export async function getDownloads(authHeader: string, id: string): Promise<Download[]> {
   const payload = await request<{ downloads: Download[] }>(
-    `/api/jobs/${encodeURIComponent(id)}/downloads`, token,
+    `/api/jobs/${encodeURIComponent(id)}/downloads`, authHeader,
   );
   return payload.downloads;
 }
 
-export async function cancelJob(token: string, id: string): Promise<Job> {
-  return request<Job>(`/api/jobs/${encodeURIComponent(id)}/cancel`, token, { method: "POST" });
+export async function cancelJob(authHeader: string, id: string): Promise<Job> {
+  return request<Job>(`/api/jobs/${encodeURIComponent(id)}/cancel`, authHeader, { method: "POST" });
 }

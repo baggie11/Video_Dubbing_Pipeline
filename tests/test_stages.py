@@ -42,7 +42,7 @@ def staged_service(tmp_path):
     objects.put("inputs/example.mp4", b"\x00\x00\x00\x18ftypmp42isom")
     store = LocalJobStore(tmp_path / "state")
     queue = LocalQueue(tmp_path / "queue", lease_s=30.0, max_attempts=2)
-    auth = DevAuthProvider({"stage-key": AuthContext("alice", "tenant-a", "alice")})
+    auth = DevAuthProvider({"stage-key": AuthContext("alice", user_id="alice")})
     limiter = InMemoryRateLimiter(capacity=100, refill_per_s=10.0, daily_quota=100)
     deps = ServiceDeps(
         store=store, queue=queue, objects=objects, auth=auth,
@@ -57,7 +57,7 @@ def staged_service(tmp_path):
 def _job(job_id: str = "job-stages") -> Job:
     now = time.time()
     return Job(
-        id=job_id, tenant_id="tenant-a", user_id="alice", langs=["hi", "bn"],
+        id=job_id, user_id="alice", langs=["hi", "bn"],
         input_key="inputs/example.mp4", content_hash="c", config_hash="g",
         model_version="v1", created_at=now, updated_at=now,
     )

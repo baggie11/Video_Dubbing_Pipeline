@@ -509,9 +509,7 @@ export class ShimState {
   private async listJobs(url: URL): Promise<Response> {
     const entries = await this.state.storage.list<Json>({ prefix: "index:" });
     let jobs = [...entries.values()];
-    const tenant = url.searchParams.get("tenant_id");
     const user = url.searchParams.get("user_id");
-    if (tenant !== null) jobs = jobs.filter((job) => stringOr(job.tenant_id) === tenant);
     if (user !== null) jobs = jobs.filter((job) => stringOr(job.user_id) === user);
     jobs.sort((a, b) =>
       numberOr(a.created_at, 0) - numberOr(b.created_at, 0) ||
@@ -846,7 +844,6 @@ async function handle(request: Request, env: Env): Promise<Response> {
         const result = await doJson<Json>(registryStub(env), "POST", "/internal/list", {
           cursor: url.searchParams.get("cursor"),
           limit: numberOr(url.searchParams.get("limit"), 50),
-          tenant_id: url.searchParams.get("tenant_id"),
           user_id: url.searchParams.get("user_id"),
         });
         return json(result);

@@ -1,12 +1,14 @@
-"""OIDC access-token authentication behind the AuthProvider boundary.
+"""Authentication providers behind the AuthProvider boundary.
 
-Introspection is used instead of local JWT verification so no new runtime
-crypto dependency is needed (ADR-0010). Tokens are never logged or cached in
-raw form; only their SHA-256 digest is used as a cache key.
+OIDC uses RFC 7662 introspection instead of local JWT verification so no new
+runtime crypto dependency is needed (ADR-0010). Basic auth verifies usernames
+and PBKDF2 password hashes stored in Postgres. Credentials are never logged or
+cached in raw form; only their SHA-256 digest is used as a cache key.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import threading
 import time
@@ -16,7 +18,7 @@ from typing import Any, Mapping
 from .adapters import AuthContext, validate_identifier
 from .config import ServiceConfig
 
-__all__ = ["OidcIntrospectionProvider"]
+__all__ = ["BasicAuthProvider", "OidcIntrospectionProvider"]
 
 
 def _safe_claim(value: Any, fallback: str) -> str:
@@ -34,6 +36,54 @@ def _safe_claim(value: Any, fallback: str) -> str:
 class _Cached:
     context: AuthContext | None
     expires_at: float
+
+
+class BasicAuthProvider:
+    """Validate HTTP Basic credentials against a Postgres-backed user store."""
+
+    challenge = 'Basic realm="bodhan-dub"'
+
+    def __init__(self, user_store: Any) -> None:
+        self._users = user_store
+        self._cache: dict[str, _Cached] = {}
+        self._lock = threading.Lock()
+
+    def authenticate(self, headers: Mapping[str, str]) -> AuthContext | None:
+        raw = headers.get("authorization") or headers.get("Authorization") or ""
+        parts = raw.split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "basic":
+            return None
+        encoded = parts[1].strip()
+        if not encoded:
+            return None
+
+        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        now = time.time()
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None and cached.expires_at > now:
+                return cached.context
+            self._cache.pop(key, None)
+
+        try:
+            decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        username, separator, password = decoded.partition(":")
+        if not separator or not username:
+            return None
+        verify = getattr(self._users, "verify", None)
+        if not callable(verify) or not verify(username, password):
+            return None
+
+        context = AuthContext(
+            principal=username,
+            user_id=username,
+            scopes=frozenset({"jobs:read", "jobs:write"}),
+        )
+        with self._lock:
+            self._cache[key] = _Cached(context, now + 60.0)
+        return context
 
 
 class OidcIntrospectionProvider:
@@ -126,21 +176,13 @@ class OidcIntrospectionProvider:
         subject = _safe_claim(payload.get(self.config.oidc_user_claim), "")
         if not subject:
             return None, 5.0
-        tenant = _safe_claim(
-            payload.get(self.config.oidc_tenant_claim), subject
-        )
         ttl = self.config.oidc_cache_ttl_s
         if exp is not None:
             try:
                 ttl = min(ttl, max(0.0, float(exp) - now - self.config.oidc_clock_skew_s))
             except (TypeError, ValueError):
                 return None, 5.0
-        context = AuthContext(
-            principal=subject,
-            tenant_id=tenant,
-            user_id=subject,
-            scopes=scopes,
-        )
+        context = AuthContext(principal=subject, user_id=subject, scopes=scopes)
         return context, ttl
 
 

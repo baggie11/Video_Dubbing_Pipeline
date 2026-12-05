@@ -9,8 +9,10 @@ CLI/test path keeps working when service dependencies are not installed.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -20,7 +22,12 @@ from typing import Any, Callable
 from .adapters import validate_identifier
 from .models import Job, JobEvent, JobStatus, InvalidTransitionError, can_transition
 
-__all__ = ["PostgresJobStore", "PostgresRateLimiter", "PostgresTaskClock"]
+__all__ = [
+    "PostgresJobStore",
+    "PostgresRateLimiter",
+    "PostgresTaskClock",
+    "PostgresUserStore",
+]
 
 
 def _require_psycopg() -> Any:
@@ -106,7 +113,6 @@ class PostgresJobStore(_SqlAdapter):
         """
         CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
             user_id TEXT NOT NULL,
             status TEXT NOT NULL,
             stage TEXT NOT NULL,
@@ -117,8 +123,8 @@ class PostgresJobStore(_SqlAdapter):
         )
         """,
         """
-        CREATE INDEX IF NOT EXISTS jobs_tenant_created_idx
-            ON jobs (tenant_id, user_id, created_at, id)
+        CREATE INDEX IF NOT EXISTS jobs_user_created_idx
+            ON jobs (user_id, created_at, id)
         """,
         """
         CREATE TABLE IF NOT EXISTS job_events (
@@ -174,18 +180,16 @@ class PostgresJobStore(_SqlAdapter):
             cur.execute(
                 self._sql(
                     "INSERT INTO jobs "
-                    "(id, tenant_id, user_id, status, stage, progress, "
+                    "(id, user_id, status, stage, progress, "
                     "created_at, updated_at, payload) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (id) DO UPDATE SET "
-                    "tenant_id=excluded.tenant_id, user_id=excluded.user_id, "
-                    "status=excluded.status, stage=excluded.stage, "
-                    "progress=excluded.progress, updated_at=excluded.updated_at, "
-                    "payload=excluded.payload"
+                    "user_id=excluded.user_id, status=excluded.status, "
+                    "stage=excluded.stage, progress=excluded.progress, "
+                    "updated_at=excluded.updated_at, payload=excluded.payload"
                 ),
                 (
                     job.id,
-                    job.tenant_id,
                     job.user_id,
                     job.status.value,
                     job.stage,
@@ -221,11 +225,10 @@ class PostgresJobStore(_SqlAdapter):
             job.updated_at = time.time()
             cur.execute(
                 self._sql(
-                    "UPDATE jobs SET tenant_id=?, user_id=?, status=?, stage=?, "
+                    "UPDATE jobs SET user_id=?, status=?, stage=?, "
                     "progress=?, updated_at=?, payload=? WHERE id=?"
                 ),
                 (
-                    job.tenant_id,
                     job.user_id,
                     job.status.value,
                     job.stage,
@@ -303,14 +306,10 @@ class PostgresJobStore(_SqlAdapter):
         cursor: str | None = None,
         limit: int = 50,
         *,
-        tenant_id: str | None = None,
         user_id: str | None = None,
     ) -> tuple[list[Job], str | None]:
         statement = "SELECT payload FROM jobs WHERE 1=1"
         params: list[Any] = []
-        if tenant_id is not None:
-            statement += " AND tenant_id = ?"
-            params.append(tenant_id)
         if user_id is not None:
             statement += " AND user_id = ?"
             params.append(user_id)
@@ -382,6 +381,122 @@ class PostgresJobStore(_SqlAdapter):
                 self._sql("SELECT job_id FROM idempotency WHERE digest = ?"), (digest,)
             ).fetchone()
             return str(row[0]) if row else job_id
+
+        return self._transaction(work)
+
+
+class PostgresUserStore(_SqlAdapter):
+    """Username/password users stored in Postgres for Basic auth."""
+
+    SCHEMA = (
+        """
+        CREATE TABLE IF NOT EXISTS auth_users (
+            username TEXT PRIMARY KEY,
+            password_hash TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )
+        """,
+    )
+
+    def _iterations(self) -> int:
+        try:
+            return max(1, int(os.environ.get("BODHAN_PBKDF2_ITERATIONS", "600000")))
+        except ValueError:
+            return 600000
+
+    @staticmethod
+    def _hash_password(password: str, iterations: int) -> str:
+        salt = secrets.token_hex(16)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations
+        )
+        return f"pbkdf2_sha256${iterations}${salt}${digest.hex()}"
+
+    @staticmethod
+    def _verify_password(password: str, encoded: str) -> bool:
+        parts = encoded.split("$", 3)
+        if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+            return False
+        try:
+            iterations = int(parts[1])
+            expected = bytes.fromhex(parts[3])
+        except (TypeError, ValueError):
+            return False
+        if iterations < 1 or iterations > 10_000_000:
+            return False
+        salt = parts[2]
+        actual = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations
+        )
+        return hmac.compare_digest(actual, expected)
+
+    def set_password(self, username: str, password: str) -> None:
+        """Create the user or replace the stored password hash."""
+        validate_identifier(username, "username")
+        if not password:
+            raise ValueError("password is required")
+
+        def work(cur: Any) -> None:
+            cur.execute(
+                self._sql(
+                    "INSERT INTO auth_users (username, password_hash, created_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT (username) DO UPDATE SET "
+                    "password_hash=excluded.password_hash, created_at=excluded.created_at"
+                ),
+                (username, self._hash_password(password, self._iterations()), time.time()),
+            )
+
+        self._transaction(work)
+
+    def add_user(self, username: str, password: str) -> None:
+        validate_identifier(username, "username")
+        if not password:
+            raise ValueError("password is required")
+
+        def work(cur: Any) -> None:
+            cur.execute(
+                self._sql(
+                    "INSERT INTO auth_users (username, password_hash, created_at) VALUES (?, ?, ?)"
+                ),
+                (username, self._hash_password(password, self._iterations()), time.time()),
+            )
+
+        self._transaction(work)
+
+    def verify(self, username: str, password: str) -> bool:
+        try:
+            validate_identifier(username, "username")
+        except ValueError:
+            return False
+
+        def work(cur: Any) -> bool:
+            row = cur.execute(
+                self._sql("SELECT password_hash FROM auth_users WHERE username = ?"), (username,)
+            ).fetchone()
+            if not row:
+                return False
+            return self._verify_password(password, str(row[0]))
+
+        return bool(self._transaction(work))
+
+    def remove_user(self, username: str) -> bool:
+        try:
+            validate_identifier(username, "username")
+        except ValueError:
+            return False
+
+        def work(cur: Any) -> bool:
+            cur.execute(self._sql("DELETE FROM auth_users WHERE username = ?"), (username,))
+            return cur.rowcount > 0
+
+        return bool(self._transaction(work))
+
+    def list_users(self) -> list[str]:
+        def work(cur: Any) -> list[str]:
+            rows = cur.execute(
+                self._sql("SELECT username FROM auth_users ORDER BY username")
+            ).fetchall()
+            return [str(row[0]) for row in rows]
 
         return self._transaction(work)
 

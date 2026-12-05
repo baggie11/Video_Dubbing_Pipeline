@@ -30,7 +30,7 @@ def sqlite_factory(tmp_path: Any) -> Any:
 
 def test_postgres_job_store_conformance(sqlite_factory: Any) -> None:
     store = PostgresJobStore(connection_factory=sqlite_factory, paramstyle="qmark")
-    created = store.create(Job(id="job-1", tenant_id="tenant-a", user_id="alice"))
+    created = store.create(Job(id="job-1", user_id="alice"))
     assert created.status is JobStatus.QUEUED
     assert store.get("job-1") is not None
 
@@ -41,15 +41,15 @@ def test_postgres_job_store_conformance(sqlite_factory: Any) -> None:
     events = store.events("job-1")
     assert [event.type for event in events] == ["created", "transitioned"]
 
-    store.create(Job(id="job-2", tenant_id="tenant-a", user_id="bob"))
-    store.create(Job(id="job-3", tenant_id="tenant-b", user_id="carol"))
-    page, cursor = store.list(limit=1, tenant_id="tenant-a")
+    store.create(Job(id="job-2", user_id="alice"))
+    store.create(Job(id="job-3", user_id="carol"))
+    page, cursor = store.list(limit=1, user_id="alice")
     assert [job.id for job in page] == ["job-1"]
     assert cursor == "job-1"
-    page, cursor = store.list(cursor, limit=10, tenant_id="tenant-a")
+    page, cursor = store.list(cursor, limit=10, user_id="alice")
     assert [job.id for job in page] == ["job-2"]
     assert cursor is None
-    assert [job.id for job in store.list(tenant_id="tenant-b")[0]] == ["job-3"]
+    assert [job.id for job in store.list(user_id="carol")[0]] == ["job-3"]
 
     assert store.claim_idempotent("upload", "key-1", "job-1") == "job-1"
     assert store.claim_idempotent("upload", "key-1", "job-2") == "job-1"
@@ -186,8 +186,11 @@ def test_rabbitmq_queue_retry_and_dlq() -> None:
 def test_parse_api_keys_with_scopes() -> None:
     keys = parse_api_keys((
         "plain-key",
-        "scoped-key:alice:tenant-a:jobs:read|jobs:write",
+        "scoped-key:alice:jobs:read|jobs:write",
+        "legacy-key:alice:ignored-tenant:jobs:read|jobs:write",
     ))
     assert keys["plain-key"].principal == "plain-key"
-    assert keys["scoped-key"].tenant_id == "tenant-a"
+    assert keys["scoped-key"].user_id == "alice"
     assert keys["scoped-key"].scopes == frozenset({"jobs:read", "jobs:write"})
+    assert keys["legacy-key"].user_id == "alice"
+    assert keys["legacy-key"].scopes == frozenset({"jobs:read", "jobs:write"})
