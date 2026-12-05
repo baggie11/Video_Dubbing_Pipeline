@@ -554,6 +554,7 @@ end-to-end orchestration.
 
 ## Documentation
 
+- [`docs/BUILD_LOG.md`](docs/BUILD_LOG.md) — build problems and solution approaches.
 - [`docs/CAVEATS.md`](docs/CAVEATS.md) — known trade-offs.
 - [`docs/RUN_NOTES.md`](docs/RUN_NOTES.md) — operational notes.
 - [`docs/OUTPUT_MIGRATION.md`](docs/OUTPUT_MIGRATION.md) — schema v1 → v2 migration.
